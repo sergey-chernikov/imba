@@ -1,0 +1,9 @@
+[submodule "imgui"]
+	path = imgui
+	url = https://github.com/ocornut/imgui
+[submodule "ConvoLib"]
+	path = ConvoLib
+	url = https://github.com/sergey-chernikov/ConvoLib
+[submodule "BitcoinArmory"]
+	path = ba/BitcoinArmory
+	url = https://github.com/goatpig/BitcoinArmory

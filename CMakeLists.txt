@@ -1,0 +1,376 @@
+CMAKE_MINIMUM_REQUIRED( VERSION 3.10 )
+
+SET (CMAKE_CXX_STANDARD 20)
+
+SET(APP_NAME imba)
+PROJECT(${APP_NAME})
+
+set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
+
+if(BUILD_COVERAGE)
+   include(CodeCoverage)
+   append_coverage_compiler_flags()
+endif()
+
+IF (NOT CMAKE_BUILD_TYPE)
+   SET(CMAKE_BUILD_TYPE "Debug")
+endif()
+
+IF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+   SET(THIRD_PARTY_BUILD_MODE "debug")
+ELSE(CMAKE_BUILD_TYPE STREQUAL "Debug")
+   SET(THIRD_PARTY_BUILD_MODE "release")
+ENDIF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+
+add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
+add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+
+SET(BUILD_CAPNP TRUE)
+SET(BUILD_CURL TRUE)
+SET(BUILD_LWS TRUE)
+add_definitions(-DNOMINMAX)
+IF(WIN32)
+   add_definitions(-DCURL_STATICLIB)
+ENDIF(WIN32)
+add_definitions(-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG)
+
+# setup directories
+set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/ConvoLib/build_deps/CMakeModules")
+
+# set versions info
+# Terminal, PB, PuB and offline tools share same version for consistency
+SET(VERSION_MAJOR 0 )
+SET(VERSION_MINOR 0 )
+SET(VERSION_PATCH 0 )
+SET(VERSION_STRING "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
+
+# set DEV_3RD_ROOT env variable to your custom location of 3rd party components
+IF (DEFINED ENV{DEV_3RD_ROOT})
+   GET_FILENAME_COMPONENT(FULL_3RD_PATH $ENV{DEV_3RD_ROOT} ABSOLUTE)
+   SET(THIRD_PARTY_COMMON_DIR ${FULL_3RD_PATH}/${THIRD_PARTY_BUILD_MODE})
+ELSE()
+   GET_FILENAME_COMPONENT(TOP_DIRECTORY ${CMAKE_SOURCE_DIR} PATH)
+   IF (WIN32)
+      SET(THIRD_PARTY_COMMON_DIR D:/3rd/${THIRD_PARTY_BUILD_MODE})
+   ELSE (WIN32)
+      SET(THIRD_PARTY_COMMON_DIR ${TOP_DIRECTORY}/3rd/${THIRD_PARTY_BUILD_MODE})
+   ENDIF()
+ENDIF()
+
+# configure output dirs
+SET(PROJECT_BINARY_DIR ${CMAKE_SOURCE_DIR}/build/${CMAKE_BUILD_TYPE} )
+
+SET( EXECUTABLE_OUTPUT_PATH ${PROJECT_BINARY_DIR}/bin )
+IF( WIN32 )
+    # output libs to same path as binaries on windows just to make life easier
+   SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /MT /MP")
+   SET(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} /MTd /MP")
+   SET( LIBRARY_OUTPUT_PATH ${EXECUTABLE_OUTPUT_PATH} )
+ELSE()
+   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC")
+   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
+   SET( LIBRARY_OUTPUT_PATH ${PROJECT_BINARY_DIR}/libs )
+ENDIF()
+
+SET(CMAKE_INCLUDE_CURRENT_DIR ON)
+
+include(LinkerFlags)
+
+IF(NOT WIN32)
+   ADD_DEFINITIONS(-Wno-multichar -Wextra -Wall -Wformat=2)
+ENDIF(NOT WIN32)
+
+# OpenSSL libs
+SET(OPENSSL_ROOT         ${THIRD_PARTY_COMMON_DIR}/OpenSSL)
+SET(CMAKE_LIBRARY_PATH ${CMAKE_LIBRARY_PATH} ${OPENSSL_ROOT}/lib)
+SET(OPENSSL_INCLUDE_DIR ${OPENSSL_ROOT}/include)
+
+IF( WIN32 )
+   SET(OPENSSL_LIB_NAME "libssl")
+   SET(OPENSSL_CRYPTO_LIB_NAME "libcrypto")
+   FIND_LIBRARY(OPENSSL_LIB NAMES ${OPENSSL_LIB_NAME} REQUIRED NO_CMAKE_ENVIRONMENT_PATH NO_SYSTEM_ENVIRONMENT_PATH NO_CMAKE_SYSTEM_PATH)
+   FIND_LIBRARY(OPENSSL_CRYPTO_LIB NAMES ${OPENSSL_CRYPTO_LIB_NAME} REQUIRED NO_CMAKE_ENVIRONMENT_PATH NO_SYSTEM_ENVIRONMENT_PATH NO_CMAKE_SYSTEM_PATH)
+ELSE()
+   SET(OPENSSL_LIB_NAME "libssl.so" "libssl" "ssl")
+   SET(OPENSSL_CRYPTO_LIB_NAME "libcrypto.so" "libcrypto" "crypto")
+   FIND_LIBRARY(OPENSSL_LIB NAMES ${OPENSSL_LIB_NAME} REQUIRED)
+   FIND_LIBRARY(OPENSSL_CRYPTO_LIB NAMES ${OPENSSL_CRYPTO_LIB_NAME} REQUIRED)
+ENDIF( WIN32 )
+
+IF ( NOT OPENSSL_LIB )
+      MESSAGE(FATAL_ERROR "Could not find OpenSSL lib")
+ENDIF( NOT OPENSSL_LIB)
+
+IF ( NOT OPENSSL_CRYPTO_LIB )
+      MESSAGE(FATAL_ERROR "Could not find OpenSSL crypto lib")
+ENDIF( NOT OPENSSL_CRYPTO_LIB)
+
+SET(OPENSSL_LIBS
+   ${OPENSSL_LIB}
+   ${OPENSSL_CRYPTO_LIB})
+INCLUDE_DIRECTORIES( ${OPENSSL_INCLUDE_DIR} )
+
+
+# spdlog
+SET(SPDLOG_INCLUDE_DIR ${THIRD_PARTY_COMMON_DIR}/SPDLog/include)
+INCLUDE_DIRECTORIES( ${SPDLOG_INCLUDE_DIR} )
+
+# imgui
+INCLUDE_DIRECTORIES( ${CMAKE_SOURCE_DIR}/imgui )
+INCLUDE_DIRECTORIES( ${CMAKE_SOURCE_DIR}/implot )
+
+IF (BUILD_CURL)
+   add_definitions(-DBUILD_CURL)
+   SET(CURL_ROOT        ${THIRD_PARTY_COMMON_DIR}/curl)
+   SET(CURL_INCLUDE_DIR ${CURL_ROOT}/include)
+   SET(CMAKE_LIBRARY_PATH ${CMAKE_LIBRARY_PATH} ${CURL_ROOT}/lib)
+   INCLUDE_DIRECTORIES( ${CURL_INCLUDE_DIR} )
+
+   IF (WIN32)
+      IF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+         SET( CURL_LIB_NAME libcurl-d.lib )
+      ELSE()
+         SET( CURL_LIB_NAME libcurl.lib )	# for some reason it's not the case atm
+      ENDIF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+   ELSE(WIN32)
+      SET( CURL_LIB_NAME curl )
+   ENDIF(WIN32)
+
+   FIND_LIBRARY(CURL_LIB NAMES ${CURL_LIB_NAME})
+   IF(NOT CURL_LIB)
+      MESSAGE( FATAL_ERROR "Could not find curl lib in ${CURL_ROOT}/lib")
+   ENDIF()
+ENDIF (BUILD_CURL)
+
+# nlohmann json
+SET(JSON_INCLUDE_DIR ${THIRD_PARTY_COMMON_DIR}/JSON/single_include)
+INCLUDE_DIRECTORIES( ${JSON_INCLUDE_DIR} )
+add_definitions(-DUSE_NLOHMANN_JSON)
+
+# cap'n'proto
+SET(CAPN_PATH ${THIRD_PARTY_COMMON_DIR}/capn )
+SET(CAPN_IMPORT ${CAPN_PATH}/import )
+SET(CAPN_LIB_PATH ${CAPN_PATH}/lib )
+INCLUDE_DIRECTORIES( ${CAPN_PATH}/include)
+
+#add_definitions(-DBUILD_ARMORY=1)
+add_definitions(-DBUILD_WALLETS)
+SET(ARMORY_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ba/BitcoinArmory/cppForSwig)
+INCLUDE_DIRECTORIES(${ARMORY_INCLUDE_DIR})
+
+   # setup libbtc
+   SET(LIBBTC_PACKAGE_ROOT ${THIRD_PARTY_COMMON_DIR}/libbtc)
+   SET(LIBBTC_LIB_DIR ${LIBBTC_PACKAGE_ROOT}/lib)
+   SET(LIBBTC_INCLUDE_DIR ${LIBBTC_PACKAGE_ROOT}/include)
+
+   IF (WIN32)
+      SET(LIBBTC_LIB_NAME btc)
+   ELSE(WIN32)
+      SET(LIBBTC_LIB_NAME libbtc.a)
+   ENDIF(WIN32)
+
+   FIND_LIBRARY( LIBBTC_LIB NAMES ${LIBBTC_LIB_NAME} PATHS ${LIBBTC_LIB_DIR} NO_DEFAULT_PATH )
+   IF( NOT LIBBTC_LIB)
+      MESSAGE( FATAL_ERROR "Could not find libbtc in ${LIBBTC_LIB_DIR}")
+   ENDIF()
+   INCLUDE_DIRECTORIES( ${LIBBTC_INCLUDE_DIR} )
+
+   # setup libwebsockets
+   add_definitions(-DBUILD_LWS=1)
+   SET(WS_PACKAGE_ROOT ${THIRD_PARTY_COMMON_DIR}/libwebsockets)
+   SET(WS_LIB_DIR ${WS_PACKAGE_ROOT}/lib)
+   SET(WS_INCLUDE_DIR ${WS_PACKAGE_ROOT}/include)
+
+   IF (WIN32)
+      SET(WS_LIB_NAME websockets_static)
+   ELSE(WIN32)
+      SET(WS_LIB_NAME libwebsockets.a)
+   ENDIF(WIN32)
+
+   FIND_LIBRARY(WS_LIB NAMES ${WS_LIB_NAME} PATHS ${WS_LIB_DIR} NO_DEFAULT_PATH )
+   IF(NOT WS_LIB)
+      MESSAGE(FATAL_ERROR "Could not find libwebsockets in ${WS_LIB_DIR}")
+   ENDIF()
+   INCLUDE_DIRECTORIES(${WS_INCLUDE_DIR})
+
+   #LMDB
+   set(LMDB_DIR "${CMAKE_SOURCE_DIR}/lmdb")
+   INCLUDE_DIRECTORIES(${LMDB_DIR})
+
+   INCLUDE_DIRECTORIES(${CMAKE_SOURCE_DIR}/ba/BitcoinArmory/cppForSwig/chacha20poly1305)
+
+#   set(CPP_WALLET_LIB_NAME WalletLib)
+
+IF (WIN32)
+   SET(CAPN_BIN ${CAPN_PATH}/bin/capnp.exe)
+   SET(CAPN_CPP_COMPILER_PLUGIN_NAME capnpc-c++.exe)
+ELSE (WIN32)
+   SET(CAPN_BIN ${CAPN_PATH}/bin/capnp)
+   SET(CAPN_CPP_COMPILER_PLUGIN_NAME capnpc-c++)
+ENDIF (WIN32)
+SET(CAPN_CPP_COMPILER_PLUGIN ${CAPN_PATH}/bin/${CAPN_CPP_COMPILER_PLUGIN_NAME})
+
+IF (WIN32)
+   SET(CAPN_LIBS ${CAPN_LIB_PATH}/capnp.lib ${CAPN_LIB_PATH}/capnp-json.lib
+                 ${CAPN_LIB_PATH}/kj.lib    ${CAPN_LIB_PATH}/kj-async.lib )
+ELSE (WIN32)
+   SET(CAPN_LIBS ${CAPN_LIB_PATH}/libcapnp.a ${CAPN_LIB_PATH}/libcapnp-json.a
+                 ${CAPN_LIB_PATH}/libkj.a    ${CAPN_LIB_PATH}/libkj-async.a )
+ENDIF (WIN32)
+
+
+IF (BUILD_SQLITE)
+   add_definitions(-DBUILD_SQLITE=1)
+   IF (WIN32)
+      SET(SQLITE_ROOT        ${THIRD_PARTY_COMMON_DIR}/SQLite3)
+      SET(SQLITE_INCLUDE_DIR ${SQLITE_ROOT})
+      INCLUDE_DIRECTORIES(${SQLITE_INCLUDE_DIR})
+
+      SET(CMAKE_LIBRARY_PATH ${CMAKE_LIBRARY_PATH} ${SQLITE_ROOT})
+      SET(SQLITE_LIB_NAME sqlite3.lib )
+      FIND_LIBRARY(SQLITE_LIB NAMES ${SQLITE_LIB_NAME} NO_CMAKE_ENVIRONMENT_PATH NO_SYSTEM_ENVIRONMENT_PATH NO_CMAKE_SYSTEM_PATH)
+
+      IF (NOT SQLITE_LIB)
+         MESSAGE(FATAL_ERROR "Could not find SQLite3 lib in ${SQLITE_ROOT}")
+      ENDIF ()
+   ELSE(WIN32)
+      INCLUDE_DIRECTORIES(/usr/local/include)
+      FIND_LIBRARY(SQLITE_LIB NAMES sqlite3)
+   ENDIF(WIN32)
+ENDIF (BUILD_SQLITE)
+
+IF (BUILD_LWS)
+   add_definitions(-DBUILD_LWS=1)
+   SET(WS_PACKAGE_ROOT ${THIRD_PARTY_COMMON_DIR}/libwebsockets)
+   SET(WS_LIB_DIR ${WS_PACKAGE_ROOT}/lib)
+   SET(WS_INCLUDE_DIR ${WS_PACKAGE_ROOT}/include)
+
+   IF (WIN32)
+      SET(WS_LIB_NAME websockets_static)
+   ELSE(WIN32)
+      SET(WS_LIB_NAME websockets)
+   ENDIF(WIN32)
+
+   FIND_LIBRARY(WS_LIB NAMES ${WS_LIB_NAME} PATHS ${WS_LIB_DIR} )
+   IF(NOT WS_LIB)
+      MESSAGE(FATAL_ERROR "Could not find libwebsockets in ${WS_LIB_DIR}")
+   ENDIF()
+   INCLUDE_DIRECTORIES(${WS_INCLUDE_DIR})
+ENDIF (BUILD_LWS)
+
+SET(CONVO_LIB_NAME      ConvoLib)
+SET(CONVO_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/ConvoLib )
+MESSAGE("ConvoLib include: ${CONVO_INCLUDE_DIR}")
+INCLUDE_DIRECTORIES( ${CONVO_INCLUDE_DIR} )
+INCLUDE_DIRECTORIES( ${CONVO_INCLUDE_DIR}/networking )
+
+SET(SRC_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/src )
+INCLUDE_DIRECTORIES( ${SRC_INCLUDE_DIR} )
+
+IF(WIN32)
+   ADD_DEFINITIONS(-D_WINSOCK_DEPRECATED_NO_WARNINGS)
+   ADD_DEFINITIONS(-DWIN32_LEAN_AND_MEAN)
+ENDIF(WIN32)
+
+IF(WIN32)
+   SET(OS_SPECIFIC_LIBS
+      Ws2_32
+      Wtsapi32
+      Iphlpapi
+      imm32
+      winmm
+      dwmapi
+      netapi32
+      crypt32
+      shlwapi
+      userenv
+      version
+      Psapi
+      Opengl32
+      )
+
+   IF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      LIST(APPEND OS_SPECIFIC_LIBS
+         msvcrtd
+      )
+   ELSE()
+      LIST(APPEND OS_SPECIFIC_LIBS
+         msvcrt
+         )
+   ENDIF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+ELSE(WIN32)
+   FIND_PACKAGE( ZLIB )
+   IF ( NOT ZLIB_FOUND )
+      MESSAGE(FATAL_ERROR "ZLIB not found")
+   ENDIF( NOT ZLIB_FOUND )
+
+   IF ( APPLE )
+      find_library(SSH2_LIB ssh2 HINTS ${CMAKE_LIBRARY_HINTS})
+      IF( NOT SSH2_LIB )
+            MESSAGE(FATAL_ERROR "Lib ssh2 not found")
+      ENDIF( NOT SSH2_LIB )
+
+      SET(OS_SPECIFIC_LIBS
+         "-framework AppKit"
+         "-framework Security"
+         "-framework SystemConfiguration"
+         "-framework IOKit"
+         ${ZLIB_LIBRARIES}
+         )
+      IF(BUILD_TESTS)
+         LIST(APPEND OS_SPECIFIC_LIBS
+            "-framework Foundation"
+            "-framework CoreFoundation"
+            "-framework CoreServices"
+            "-framework CoreText"
+            "-framework Cocoa"
+            "-framework Carbon"
+            "-framework Metal"
+            "-framework QuartzCore"
+            "-framework IOSurface"
+            )
+      ENDIF(BUILD_TESTS)
+
+      IF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+
+         LIST (APPEND OS_SPECIFIC_LIBS
+            ${SSH2_LIB}
+         )
+      ELSE()
+         LIST (APPEND OS_SPECIFIC_LIBS
+            ${SSH2_LIB}
+         )
+      ENDIF(CMAKE_BUILD_TYPE STREQUAL "Debug")
+
+   ELSE(APPLE)
+      set(CMAKE_FIND_LIBRARY_SUFFIXES .so .so.1 .a)
+      set(CMAKE_FIND_LIBRARY_PREFIXES lib)
+      set(CMAKE_LIBRARY_HINTS /lib/x86_64-linux-gnu /usr/lib)
+
+      find_library(SSH2_LIB ssh2 HINTS ${CMAKE_LIBRARY_HINTS})
+      IF( NOT SSH2_LIB )
+            MESSAGE(FATAL_ERROR "Lib ssh2 not found")
+      ENDIF( NOT SSH2_LIB )
+
+      FIND_PACKAGE( Threads REQUIRED )
+
+      SET(OS_SPECIFIC_LIBS
+         ${ZLIB_LIBRARIES}
+         m
+         dl
+         ${CMAKE_THREAD_LIBS_INIT}
+      )
+   ENDIF( APPLE )
+ENDIF(WIN32)
+
+#SET(ARMORY_LIB Armory)
+#ADD_SUBDIRECTORY(ba)
+ADD_SUBDIRECTORY(ConvoLib)
+ADD_SUBDIRECTORY(src)
+
+#IF (BUILD_TESTS)
+#   ADD_SUBDIRECTORY(tests)
+#ENDIF (BUILD_TESTS)
+
+MESSAGE("3rd party root : ${THIRD_PARTY_COMMON_DIR}")
+MESSAGE("build type     : ${CMAKE_BUILD_TYPE}")
