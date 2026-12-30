@@ -85,94 +85,10 @@ bool BitcoinAdapter::start()
 
 ProcessingResult BitcoinAdapter::process(const msg::Envelope &env)
 {
-   if (env.contentType == msg::ContentType::capnp) {
-#if 0
-      if (env.isRequest()) {
-         return imba::Adapter::process(env);
-      }
-#endif
-   }
-   else if (env.contentType == msg::ContentType::text) {
+   if (env.contentType == msg::ContentType::text) {
       if (env.message == "list_wallets") {
          listWallets();
          return ProcessingResult::Success;
-      }
-      else if (env.message.find("monitor_address:") == 0) {
-         const auto& address = env.message.substr(16);
-         //if (monAddr_.find(address) != monAddr_.end()) {
-            pushRequest(user_, user_, "monitor_address:" + address
-               , msg::ContentType::text, msg::bus_clock::now() +
-               env.repeatInterval, 0, env.repeatInterval);
-         //}
-         getAddressTXs(address, [this, address, env](const std::vector<TxDetail>& txs
-            , const std::string& errMsg, bool retry)
-         {
-            if (retry) {
-               if (env.repeatInterval.count()) {
-                  pushRequest(user_, user_, env.message, msg::ContentType::text
-                     , msg::bus_clock::now() + env.repeatInterval, 0, env.repeatInterval);
-               }
-               return;
-            }
-            capnp::MallocMessageBuilder msg;
-#if 0
-            auto notif = msg.initRoot<cs::Notification>();
-            if (!errMsg.empty()) {
-               logger_->error("[{}::monitor_address] invalid result: {}", name(), errMsg);
-               notif.setError(errMsg);
-               return sendNotif(msg, makeDumpFnRPC("monitor_address", notif));
-            }
-            auto msgDepo = notif.initDeposit();
-            auto msgAddr = msgDepo.initAddress();
-            msgAddr.setAddress(address);
-            auto msgAsset = msgAddr.initAsset();
-
-            for (const auto& tx : txs) {
-               auto msgTX = msgDepo.initTx();
-               auto msgAmount = msgTX.initAmount();
-               msgAmount.setAmount(tx.amount.toString());
-               msgTX.setTxHash(tx.txHash);
-               msgTX.setConfCount(tx.confCount);
-               sendNotif(msg, makeDumpFnRPC("monitor_address", notif));
-            }
-#endif
-         });
-         return ProcessingResult::Success;
-      }
-      else if (env.message.find("monitor_tx:") == 0) {
-         const auto& txId = env.message.substr(11);
-         //if (env.repeatInterval.count() && (monTX_.find(txId) != monTX_.end())) {
-            pushRequest(user_, user_, env.message, msg::ContentType::text
-               , msg::bus_clock::now() + env.repeatInterval, 0, env.repeatInterval);
-         //}
-         const std::string wallet;  //FIXME
-         requestRPC(convo::RPC::Bitcoin::GetTransaction(rpcEndpoint_, wallet
-            , txId, false), [this, env, txId](const json& response)
-         {
-            if (response.is_null()) {
-               if (env.repeatInterval.count()) {
-                  pushRequest(user_, user_, env.message, msg::ContentType::text
-                     , msg::bus_clock::now() + env.repeatInterval, 0, env.repeatInterval);
-               }
-               return;
-            }
-            capnp::MallocMessageBuilder msg;
-#if 0
-            auto notif = msg.initRoot<cs::Notification>();
-            auto msgTX = notif.initTx();
-            msgTX.setTxHash(txId);
-            const auto& result = response["result"];
-            auto msgAmount = msgTX.initAmount();
-            msgAmount.setAmount(XBTDecimalAmount::fromArithmetic(result["amount"].get<double>()).toString());
-
-            if (result.contains("confirmations")) {
-               msgTX.setConfCount(result["confirmations"].get<int32_t>());
-            } else {
-               msgTX.setConfCount(0);
-            }
-            sendNotif(msg, makeDumpFnRPC("monitor_tx", notif));
-#endif
-         });
       }
       else if (env.message == "get_cur_block") {
          getCurBlock([this](uint32_t curBlock)
@@ -185,6 +101,8 @@ ProcessingResult BitcoinAdapter::process(const msg::Envelope &env)
                checkWalletsBalance();
             }
          }, true);
+         listTransactions();
+
          if (env.repeatInterval.count()) {
             pushRequest(user_, user_, env.message, msg::ContentType::text
                , msg::bus_clock::now() + env.repeatInterval, 0, env.repeatInterval);
@@ -199,6 +117,41 @@ ProcessingResult BitcoinAdapter::process(const msg::Envelope &env)
             return ProcessingResult::Success;
          }
       }
+   }
+   else if (env.isRequest() && (env.contentType == msg::ContentType::json)) try {
+      const auto& msg = json::parse(env.message);
+      if (msg.contains("set_label")) {
+         const auto& msgSL = msg["set_label"];
+         requestRPC(convo::RPC::Bitcoin::SetLabel(rpcEndpoint_, msgSL["address"]
+            .get<std::string>(), msgSL["label"].get<std::string>())
+            , [this, env](const json& response)
+         {
+            if (response.is_null()) {
+               pushResponse(user_, env, "error");
+            } else {
+               pushResponse(user_, env, {});
+            }
+         });
+      } else if (msg.contains("is_addr_valid")) {
+         return processValidateAddr(env, msg["is_addr_valid"].get<std::string>());
+      } else if (msg.contains("import_address")) {
+         const auto& msgIA = msg["import_address"];
+         requestRPC(convo::RPC::Bitcoin::ImportAddress(rpcEndpoint_, msgIA["wallet"]
+            .get<std::string>(), msgIA["address"].get<std::string>(), msgIA["label"]
+            .get<std::string>()), [this, env](const json& response)
+         {
+            pushResponse(user_, env, {});
+            checkWalletsBalance();
+         });
+      } else {
+         logger_->warn("[{}:process] #{} unknown request {} from {}", name()
+            , env.foreignId(), env.message, env.sender->name());
+         return ProcessingResult::Ignored;
+      }
+      return ProcessingResult::Success;
+   }
+   catch (const std::exception&) {
+      return ProcessingResult::Error;
    }
    return ProcessingResult::Ignored;
 }
@@ -674,23 +627,23 @@ ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*T
    return ProcessingResult::Success;
 }
 
-ProcessingResult BitcoinAdapter::processValidateAddr(const std::string& addrStr)
+ProcessingResult BitcoinAdapter::processValidateAddr(const convo::msg::Envelope& env
+   , const std::string& addrStr)
 {
-   capnp::MallocMessageBuilder msg;
-#if 0
-   auto rep = msg.initRoot<cs::Response>();
-   rep.setSuccess(true);
-   try {
-      const auto& addr = Address::fromAddressString(addrStr);
-      rep.setValidateAddress(true);
-   }
-   catch (const std::exception& e) {
-      rep.setError(e.what());
-      rep.setValidateAddress(false);
-   }
-   sendResponse(meta.replyTo, msg, meta.correlationId, makeDumpFnRPC("validateAddr"
-      , rep, meta.replyTo, meta.correlationId));
-#endif
+   const auto& sendResponse = [this, env, addrStr](bool valid)
+   {
+      pushResponse(user_, env, json{ {"is_addr_valid", {{"address", addrStr}
+         , {"valid", valid}}}}.dump(), msg::ContentType::json);
+   };
+   requestRPC(convo::RPC::Bitcoin::ValidateAddress(rpcEndpoint_, addrStr)
+      , [this, sendResponse](const json& response)
+   {
+      if (response.is_null()) { return sendResponse(false); }
+      if (response.contains("result") && response["result"].is_object()) {
+         return sendResponse(response["result"]["isvalid"].get<bool>());
+      }
+      sendResponse(false);
+   });
    return ProcessingResult::Success;
 }
 
@@ -751,6 +704,115 @@ BitcoinAdapter::Balance BitcoinAdapter::getWalletBalance(const nlohmann::json& m
    return result;
 }
 
+void BitcoinAdapter::listAddresses(const std::string& wallet)
+{
+   requestRPC(convo::RPC::Bitcoin::ListReceivedByAddress(rpcEndpoint_
+      , wallet), [this, wallet](const json& response)
+   {
+      if (response.is_null() || !response.contains("result") ||
+         !response["result"].is_array()) {
+         pushUpdate(user_, uiUser_, "status:invalid response");
+         return;
+      }
+      json addresses = json::array({});
+      for (const auto& addr : response["result"]) {
+         const auto& address = addr["address"].get<std::string>();
+         const auto& it = addresses_.find(address);
+         std::string id;
+         const auto txN = (uint32_t)addr["txids"].size();
+         if (it == addresses_.end()) {
+            id = std::format("#{:04}", lastAddrIndex_++);
+         } else {
+            if (it->second.txN == txN) { continue; }
+            id = it->second.id;
+         }
+
+         const int64_t amount = addr["amount"].get<double>() * kMult;
+         addresses.push_back({ {"address", address}, {"id", id}, {"label"
+            , addr["label"].get<std::string>()}, {"received", amount}
+            , {"txN", txN } });
+         AddrBalance addrBal{ .txN = txN, .id = id };
+         addrBal.used = amount;
+         addresses_[address] = std::move(addrBal);
+      }
+      pushUpdate(user_, uiUser_, json{ {"addresses", {
+         {"wallet_id", wallet}, {"data", addresses}}} }.dump()
+         , msg::ContentType::json);
+   });
+}
+
+void BitcoinAdapter::getSpendableAddresses(const std::string& wallet)
+{
+   requestRPC(convo::RPC::Bitcoin::ListUnspent(rpcEndpoint_, wallet, {})
+      , [this, wallet](const json& response)
+   {
+      if (response.is_null() || !response.contains("result") ||
+         !response["result"].is_array()) {
+         pushUpdate(user_, uiUser_, "status:invalid response");
+         return;
+      }
+      std::unordered_set<std::string> seenAddrs;
+      for (const auto& addr : response["result"]) {
+         const auto& address = addr["address"].get<std::string>();
+         seenAddrs.insert(address);
+         const int64_t amount = addr["amount"].get<double>() * kMult;
+         const auto nbConf = addr["confirmations"].get<uint32_t>();
+         const auto& it = addresses_.find(address);
+         if (it == addresses_.end()) {
+            const auto& id = std::format("#{:04}", lastAddrIndex_++);
+            AddrBalance addrBal{ .txN = 1, .id = id };
+            if (nbConf > 2) {
+               addrBal.trusted = amount;
+            } else {
+               addrBal.pending = amount;
+            }
+            addresses_[address] = std::move(addrBal);
+         } else if (it->second.isNew) {
+            if (nbConf > 2) {
+               it->second.trusted += amount;
+            } else {
+               it->second.pending += amount;
+            }
+         } else {
+            if (nbConf > 2) {
+               it->second.trusted = amount;
+            } else {
+               it->second.pending = amount;
+            }
+         }
+      }
+      json msgAddrsBal{ {"wallet_id", wallet} };
+      auto& addresses = msgAddrsBal["data"] = json::array({});
+      for (const auto& addr : seenAddrs) {
+         auto& bal = addresses_[addr];
+         bal.isNew = false;
+         addresses.push_back({ {"address", addr}, {"id", bal.id}
+            , {"confirmed", bal.trusted}, {"unconfirmed", bal.pending}
+            , {"txN", bal.txN} });
+      }
+      pushUpdate(user_, uiUser_, json{ {"addr_balances", msgAddrsBal} }
+         .dump(), msg::ContentType::json);
+   });
+}
+
+void BitcoinAdapter::listTransactions()
+{
+   requestRPC(convo::RPC::Bitcoin::ListTransactions(rpcEndpoint_, numTXsToSkip_)
+      , [this](const json& response)
+   {
+      if (response.is_null() || !response.contains("result") ||
+         !response["result"].is_array()) {
+         pushUpdate(user_, uiUser_, "status:invalid response");
+         return;
+      }
+      const auto& txs = response["result"];
+      if (txs.empty()) { return; }
+      numTXsToSkip_ += txs.size();
+      pushUpdate(user_, uiUser_, json{ {"transactions", txs}}.dump()
+         , msg::ContentType::json);
+   });
+}
+
 void BitcoinAdapter::checkWalletsBalance()
 {
    for (auto& wallet : wallets_) {
@@ -766,7 +828,7 @@ void BitcoinAdapter::checkWalletsBalance()
             pushUpdate(user_, uiUser_, "status:invalid wallet balance");
             return;
          }
-         const auto newBal = getWalletBalance(result["mine"]);
+         const auto& newBal = getWalletBalance(result["mine"]);
          if (newBal != wallet.second) {
             wallet.second = newBal;
             pushUpdate(user_, uiUser_, json{ {"wallet_balances", {{"id", wallet.first}
@@ -774,94 +836,8 @@ void BitcoinAdapter::checkWalletsBalance()
                , {"immature", newBal.immature}, {"user", newBal.used}}}}.dump()
                , msg::ContentType::json);
 
-            requestRPC(convo::RPC::Bitcoin::ListReceivedByAddress(rpcEndpoint_
-               , wallet.first), [this, walletId=wallet.first](const json& response)
-            {
-               if (response.is_null() || !response.contains("result") ||
-                  !response["result"].is_array()) {
-                  pushUpdate(user_, uiUser_, "status:invalid response");
-                  return;
-               }
-               json addresses = json::array({});
-               for (const auto& addr : response["result"]) {
-                  const auto& address = addr["address"].get<std::string>();
-                  const auto& it = addresses_.find(address);
-
-                  auto id = addr["label"].get<std::string>();
-                  const auto txN = (uint32_t)addr["txids"].size();
-                  if (it == addresses_.end()) {
-                     if (id.empty()) {
-                        id = std::format("{:04}", lastAddrIndex_);
-                     }
-                     lastAddrIndex_++;
-                  } else {
-                     if (it->second.txN == txN) { continue; }
-                     id = it->second.id;
-                  }
-
-                  const int64_t amount = addr["amount"].get<double>() * kMult;
-                  addresses.push_back({ {"address", address}, {"id", id}
-                     , {"received", amount}, {"txN", txN } });
-                  AddrBalance addrBal{ .txN = txN, .id = id };
-                  addrBal.used = amount;
-                  addresses_[address] = std::move(addrBal);
-               }
-               pushUpdate(user_, uiUser_, json{ {"addresses", {
-                  {"wallet_id", walletId}, {"data", addresses}}}}.dump()
-                  , msg::ContentType::json);
-
-               requestRPC(convo::RPC::Bitcoin::ListUnspent(rpcEndpoint_, walletId, {})
-                  , [this, walletId](const json& response)
-               {
-                  if (response.is_null() || !response.contains("result") ||
-                     !response["result"].is_array()) {
-                     pushUpdate(user_, uiUser_, "status:invalid response");
-                     return;
-                  }
-                  json msgBals{ {"wallet_id", walletId} };
-                  std::unordered_set<std::string> seenAddrs;
-                  for (const auto& addr : response["result"]) {
-                     const auto& address = addr["address"].get<std::string>();
-                     seenAddrs.insert(address);
-                     const int64_t amount = addr["amount"].get<double>() * kMult;
-                     const auto nbConf = addr["confirmations"].get<uint32_t>();
-                     const auto& it = addresses_.find(address);
-                     if (it == addresses_.end()) {
-                        const auto& id = std::format("{:04}", lastAddrIndex_++);
-                        AddrBalance addrBal{ .txN = 1, .id = id };
-                        if (nbConf > 2) {
-                           addrBal.trusted = amount;
-                        } else {
-                           addrBal.pending = amount;
-                        }
-                        addresses_[address] = std::move(addrBal);
-                     } else if (it->second.isNew) {
-                        if (nbConf > 2) {
-                           it->second.trusted += amount;
-                        } else {
-                           it->second.pending += amount;
-                        }
-                     } else {
-                        if (nbConf > 2) {
-                           it->second.trusted = amount;
-                        } else {
-                           it->second.pending = amount;
-                        }
-                     }
-                  }
-                  json msgAddrsBal{ {"wallet_id", walletId}};
-                  auto& addresses = msgAddrsBal["data"] = json::array({});
-                  for (const auto& addr : seenAddrs) {
-                     auto& bal = addresses_[addr];
-                     bal.isNew = false;
-                     addresses.push_back({ {"address", addr}, {"id", bal.id}
-                        , {"confirmed", bal.trusted}, {"unconfirmed", bal.pending}
-                        , {"txN", bal.txN}});
-                  }
-                  pushUpdate(user_, uiUser_, json{ {"addr_balances", msgAddrsBal} }
-                     .dump(), msg::ContentType::json);
-               });
-            });
+            listAddresses(wallet.first);
+            getSpendableAddresses(wallet.first);
          }
       });
    }

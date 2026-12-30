@@ -93,7 +93,8 @@ namespace imba {
          , uint32_t minConf = 0, uint32_t maxConf = 9999999);
       convo::ProcessingResult processAddrBalance(const std::string& address);
       convo::ProcessingResult processSendTX(const std::string& walletPass);
-      convo::ProcessingResult processValidateAddr(const std::string&);
+      convo::ProcessingResult processValidateAddr(const convo::msg::Envelope&
+         , const std::string&);
       convo::ProcessingResult processWalletBalance(const std::string& walletId);
 
       void listWallets();
@@ -116,6 +117,9 @@ namespace imba {
          }
       };
       static Balance getWalletBalance(const nlohmann::json& mine);
+      void listAddresses(const std::string& wallet);
+      void getSpendableAddresses(const std::string& wallet);
+      void listTransactions();
 
    private:
       const std::shared_ptr<convo::msg::User>   uiUser_;
@@ -138,13 +142,8 @@ namespace imba {
 
       std::unordered_map<std::string, Balance>     wallets_;
       std::unordered_map<std::string, AddrBalance> addresses_;
-      int   lastAddrIndex_{ 0 };
-#if 0
-      std::unordered_set<std::string>          refreshIds_;
-      std::map<convo::msg::SeqId, BinaryData>  broadcastReqs_;
-      std::map<BinaryData, std::map<Address, uint64_t>> zcCache_;
-      std::unordered_map<std::string, std::string> ledgerIdByAddr_;
-#endif
+      int      lastAddrIndex_{ 0 };
+      unsigned numTXsToSkip_{ 0 };
    };
 }
 

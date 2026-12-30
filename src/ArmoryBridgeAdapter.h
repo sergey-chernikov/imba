@@ -24,7 +24,10 @@ namespace imba {
       convo::ProcessingResult process(const convo::msg::Envelope&) override;
       bool processBroadcast(const convo::msg::Envelope&) override;
 
-      Users supportedReceivers() const override { return { user_ }; }
+      ContentTypes supportedContent() const override {
+         return { convo::msg::ContentType::text, convo::msg::ContentType::json
+            , convo::msg::ContentType::capnp };
+      }
       std::string name() const override { return "ArmoryBridge"; }
 
    protected:

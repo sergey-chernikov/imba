@@ -22,7 +22,7 @@ namespace imba
       bool processBroadcast(const convo::msg::Envelope&) override;
 
       ContentTypes supportedContent() const override {
-         return { convo::msg::ContentType::text, convo::msg::ContentType::capnp };
+         return { convo::msg::ContentType::text, convo::msg::ContentType::json };
       }
       Users supportedReceivers() const override { return { user_ }; }
 

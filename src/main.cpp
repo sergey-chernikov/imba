@@ -94,10 +94,10 @@ int main(int argc, const char** argv)
 
       std::shared_ptr<imba::UIAdapter> ui;
 #ifdef WIN32_GUI
-         inprocBus.addAdapter(std::make_shared<UIAdapter>(logger, hInstance, nCmdShow
-            , trdbot::User::create(trdbot::Users::UI)));
+         inprocBus.addAdapter(std::make_shared<UIAdapter>(logger, settings.ui()
+            , hInstance, nCmdShow));
 #else
-         ui = std::make_shared<imba::UIAdapter>(logger);
+         ui = std::make_shared<imba::UIAdapter>(logger, settings.ui());
 #endif
       inprocBus.addAdapter(ui);
       return inprocBus.run([ui] { return ui->frameLoop(); } );

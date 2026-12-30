@@ -83,6 +83,13 @@ bool Settings::loadFromBuf(const std::string& buf)
          dumpAPI_ = false;
       }
 
+      if (obj.contains("UI") && obj["UI"].is_object()) {
+         ui_ = obj["UI"];
+      }
+      else {
+         ui_ = json::object();
+      }
+
       if (obj.contains("armory") && obj["armory"].is_object()) {
          armory_ = obj["armory"];
       }
@@ -94,9 +101,9 @@ bool Settings::loadFromBuf(const std::string& buf)
       }
 
       if (logger_) {
-         logger_->info("log_file:{}, log_level:{}, dump_API:{}\narmory: {}\n"
-            "bitcoin: {}\nnotify: {}", logFile_, logLevel_, dumpAPI_, armory_.dump()
-            , bitcoin_.dump(), notify_.dump());
+         logger_->info("log_file:{}, log_level:{}, dump_API:{}, UI: {}, armory: {}"
+            ", bitcoin: {}, notify: {}", logFile_, logLevel_, dumpAPI_, dump(ui_)
+            , dump(armory_), dump(bitcoin_), dump(notify_));
       }
    }
    catch (const json::exception& e) {
@@ -106,4 +113,29 @@ bool Settings::loadFromBuf(const std::string& buf)
       return false;
    }
    return true;
+}
+
+static void replacePassword(json& obj)
+{
+   for (auto& [key, item] : obj.items()) {
+      if ((key == "password") && item.is_string()) {
+         item = "*****";
+      }
+      else if (item.is_object()) {
+         replacePassword(item);
+      }
+      else if (item.is_array()) for (auto& it : item) {
+         if (it.is_object()) {
+            replacePassword(it);
+         }
+      }
+   }
+}
+
+std::string Settings::dump(const json& obj) const
+{
+   if (obj.is_null()) { return "nil"; }
+   auto objCopy = obj;
+   replacePassword(objCopy);
+   return objCopy.dump();
 }

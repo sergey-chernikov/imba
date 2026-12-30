@@ -20,8 +20,8 @@ namespace imba {
          UI,
          Notify,
          Armory,
-         Bitcoin,
-         last	//more bitcoin-core-like to follow
+         Bitcoin = 100, //allow for multiple bitcoin core instances (only 1 supported, yet)
+         Liquid = 200,  //currently unsupported
       };
 
       class User : public convo::msg::User
@@ -52,10 +52,12 @@ namespace imba {
 
          bool loadFromFile(const std::string&);
          bool loadFromBuf(const std::string&);
+         std::string dump(const nlohmann::json&) const;
 
          DECLARE_SETTING(std::string, logFile);
          DECLARE_SETTING(unsigned, logLevel);
          DECLARE_SETTING(bool, dumpAPI);
+         DECLARE_SETTING(nlohmann::json, ui);
          DECLARE_SETTING(nlohmann::json, armory);
          DECLARE_SETTING(nlohmann::json, bitcoin);
          DECLARE_SETTING(nlohmann::json, notify);
