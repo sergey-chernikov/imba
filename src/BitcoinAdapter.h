@@ -42,11 +42,7 @@ namespace imba {
 
       void getCurBlock(const std::function<void(uint32_t)>&, bool force = false);
       void checkWalletsBalance();
-#if 0
-      void startMonitorAddress(const std::string&, unsigned pollIntervalS) override;
-      void startMonitorTX(const std::string&, unsigned pollIntervalS) override;
-      cs::mon::HealthStatus healthy() const override;
-#endif
+
       void registerUsedAddresses();
       void processPasswordPrompt(convo::msg::SeqId reqId, const std::string& cbId
          , uint32_t cnt);

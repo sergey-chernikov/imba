@@ -136,13 +136,30 @@ ProcessingResult BitcoinAdapter::process(const msg::Envelope &env)
          return processValidateAddr(env, msg["is_addr_valid"].get<std::string>());
       } else if (msg.contains("import_address")) {
          const auto& msgIA = msg["import_address"];
-         requestRPC(convo::RPC::Bitcoin::ImportAddress(rpcEndpoint_, msgIA["wallet"]
-            .get<std::string>(), msgIA["address"].get<std::string>(), msgIA["label"]
-            .get<std::string>()), [this, env](const json& response)
+         const auto& wallet = msgIA["wallet"].get<std::string>();
+         requestRPC(convo::RPC::Bitcoin::ImportAddress(rpcEndpoint_, wallet
+            , msgIA["address"].get<std::string>(), msgIA["label"].get<std::string>())
+            , [this, env, wallet](const json& response)
          {
             pushResponse(user_, env, {});
             checkWalletsBalance();
          });
+      } else if (msg.contains("new_address")) {
+         const auto& msgNA = msg["new_address"];
+         const auto& wallet = msgNA["wallet"].get<std::string>();
+         requestRPC(convo::RPC::Bitcoin::NewAddress(rpcEndpoint_, wallet
+            , msgNA["type"].get<std::string>(), msgNA["label"].get<std::string>())
+            , [this, env, wallet](const json& res)
+         {
+            if (res.contains("result") && !res["result"].is_null() && res["error"].is_null()) {
+            } else {
+               const auto& errMsg = res["error"]["message"].get<std::string>();
+               logger_->error("[{}::new_address] invalid result: {}", name(), errMsg);
+            }
+            pushResponse(user_, env, {});
+            listAddresses(wallet);
+         });
+
       } else {
          logger_->warn("[{}:process] #{} unknown request {} from {}", name()
             , env.foreignId(), env.message, env.sender->name());
@@ -349,100 +366,7 @@ void BitcoinAdapter::startMonitorTX(const std::string& txId, unsigned pollInterv
    monEvtTX_.insert(txId);
 }
 #endif
-#if 0
-ProcessingResult BitcoinAdapter::processNewDepositAddr(const CryptoAsset::Reader& asset
-   , const RPCmeta& meta)
-{
-   capnp::MallocMessageBuilder msg;
-   auto rep = msg.initRoot<cs::Response>();
-   rep.setSuccess(false);
-   if (asset.getNetwork() != ::Network::BITCOIN) {
-      rep.setError("invalid asset network");
-      sendResponse(meta.replyTo, msg, meta.correlationId, makeDumpFnRPC("newDepoAddr"
-         , rep, meta.replyTo, meta.correlationId));
-      return ProcessingResult::Error;
-   }
-   if (useArmory_) {
-      if (healthy() != cs::mon::HealthStatus::FULLY_HEALTHY) {
-         rep.setError("wallet not ready, yet");
-         sendResponse(meta.replyTo, msg, meta.correlationId, makeDumpFnRPC("newDepoAddr"
-            , rep, meta.replyTo, meta.correlationId));
-         return ProcessingResult::Error;
-      }
-      capnp::MallocMessageBuilder msgAB;
-      auto msgWallet = msgAB.initRoot<Codec::Bridge::ToBridge>().initWallet();
-      const auto& firstWallet = *hotWallets_.cbegin();
-      msgWallet.setWalletId(firstWallet.first);
-      msgWallet.setAccountId(firstWallet.second.accountId);
-      auto msgGetAddr = msgWallet.initGetAddress();
-      msgGetAddr.setNew();
-      msgGetAddr.setType((uint32_t)AddressEntryType::P2WPKH);
-      sendABrequest(msgAB, [this, meta, walletId=firstWallet.first]
-         (const Codec::Bridge::RpcReply::Reader& response)
-      {
-         capnp::MallocMessageBuilder msg;
-         auto rep = msg.initRoot<cs::Response>();
-         rep.setSuccess(false);
-         if ((response.which() != Codec::Bridge::RpcReply::WALLET) ||
-            (response.getWallet().which() != Codec::Bridge::WalletReply::GET_ADDRESS)) {
-            const std::string errMsg = response.getError();
-            logger_->error("[{}::newDepoAddr] unexpected response {}: {}"
-               , name(), (int)response.which(), errMsg);
-            rep.setError(errMsg);
-            sendResponse(meta.replyTo, msg, meta.correlationId
-               , makeDumpFnRPC("newDepoAddr", rep, meta.replyTo, meta.correlationId));
-            return ProcessingResult::Error;
-         }
-         rep.setSuccess(true);
-         const auto& msgAddr = response.getWallet().getGetAddress();
-         const auto& addr = bs::Address::fromAddressString(msgAddr.getAddressString());
-         hotWallets_[walletId].depoAddresses[addr] = {};
-         auto msgRep = rep.initGetNewDepositAddress();
-         msgRep.setAddress(msgAddr.getAddressString());
-         auto msgAsset = msgRep.initAsset();
-         msgAsset.setCoin(Coin::BTC);
-         msgAsset.setFormat(Format::UTXO);
-         msgAsset.setNetwork(::Network::BITCOIN);
-         sendResponse(meta.replyTo, msg, meta.correlationId
-            , makeDumpFnRPC("newDepoAddr", rep, meta.replyTo, meta.correlationId));
-         return ProcessingResult::Success;
-      });
-   }
-   else {
-      requestRPC(bs::Bitcoin::NewAddress(rpcEndpoint_, rpcWallet()), [this, meta]
-         (const json& res)
-      {
-         capnp::MallocMessageBuilder msg;
-         auto rep = msg.initRoot<cs::Response>();
-         rep.setSuccess(false);
-         if (res.is_null()) {
-            logger_->error("[{}::newDepoAddr] no response", name());
-            rep.setError("invalid response");
-            return sendResponse(meta.replyTo, msg, meta.correlationId
-               , makeDumpFnRPC("newDepoAddr", rep, meta.replyTo, meta.correlationId));
-         }
-         if (res.contains("result") && !res["result"].is_null() && res["error"].is_null()) {
-            rep.setSuccess(true);
-            auto msgRep = rep.initGetNewDepositAddress();
-            msgRep.setAddress(res["result"].get<std::string>());
-            auto msgAsset = msgRep.initAsset();
-            msgAsset.setCoin(Coin::BTC);
-            msgAsset.setFormat(Format::UTXO);
-            msgAsset.setNetwork(::Network::BITCOIN);
-            sendResponse(meta.replyTo, msg, meta.correlationId
-               , makeDumpFnRPC("newDepoAddr", rep, meta.replyTo, meta.correlationId));
-         } else {
-            const auto& errMsg = res["error"]["message"].get<std::string>();
-            logger_->error("[{}::newDepoAddr] invalid result: {}", name(), errMsg);
-            rep.setError(errMsg);
-            sendResponse(meta.replyTo, msg, meta.correlationId
-               , makeDumpFnRPC("newDepoAddr", rep, meta.replyTo, meta.correlationId));
-         }
-      });
-   }
-   return ProcessingResult::Success;
-}
-#endif
+
 ProcessingResult BitcoinAdapter::processAddrBalance(const std::string& address)
 {
 #if 0

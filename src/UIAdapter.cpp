@@ -196,9 +196,11 @@ namespace imba {
          Balance     balance;
          Addresses   addresses;
 
-         bool  importAddrIsActive{ false };
+         bool  newAddrIsActive{ false };
          char  importAddr[64]{ "" };
-         char  importAddrLabel[128]{ "" };
+         char  addrLabel[128]{ "" };
+         const char* addrTypes[4] = { "legacy", "p2sh-segwit", "bech32", "bech32m"};
+         int addrTypeSel{ 2 };
       };
 
       class Wallets
@@ -363,7 +365,7 @@ namespace imba {
          std::atomic_uint32_t curBlock{ 0 };
          Wallets        wallets;
          Transactions   transactions;
-         std::atomic_bool  newEvent{ true };
+         std::atomic_bool  newEvent{ false };
       };
 
       static std::map<imba::Users, Widget>   widgets;
@@ -402,25 +404,46 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                ImGui::SameLine();
                ImGui::Checkbox(std::format("*##w {} cb", walletId).c_str()
                   , &wallets.expandAllAddresses);
+               ImGui::SetItemTooltip("Expand all addresses");
                ImGui::SameLine();
-               const bool importAddrActive = w.importAddrIsActive;
-               if (importAddrActive) {
+               const bool newAddrActive = w.newAddrIsActive;
+               if (newAddrActive) {
                   ImGui::BeginDisabled();
                }
-               if (ImGui::Button(" + ##import addr")) {
-                  w.importAddrIsActive = true;
+               if (ImGui::Button(" + ##add addr")) {
+                  w.newAddrIsActive = true;
                }
-               if (importAddrActive) {
+               ImGui::SetItemTooltip("Create or import address");
+               if (newAddrActive) {
                   ImGui::EndDisabled();
                }
-               if (w.importAddrIsActive) {
-                  ImGui::SetNextItemWidth(lineH * 16);
+               if (w.newAddrIsActive) {
+                  if (ImGui::Button("New")) {
+                     sendRequest(u, { {"new_address", {{"label", w.addrLabel}
+                     , {"wallet", walletId}, {"type", w.addrTypes[w.addrTypeSel]}}}});
+                     w.newAddrIsActive = false;
+                  }
+                  ImGui::SameLine();
+                  static const ImGuiComboFlags comboFlags = ImGuiComboFlags_HeightSmall
+                     | ImGuiComboFlags_WidthFitPreview | ImGuiComboFlags_PopupAlignLeft;
+                  if (ImGui::BeginCombo("##addr type", w.addrTypes[w.addrTypeSel], comboFlags)) {
+                     for (int n = 0; n < IM_COUNTOF(w.addrTypes); n++) {
+                        const bool isSelected = (w.addrTypeSel == n);
+                        if (ImGui::Selectable(w.addrTypes[n], isSelected)) {
+                           w.addrTypeSel = n;
+                        }
+                        if (isSelected) { ImGui::SetItemDefaultFocus(); }
+                     }
+                     ImGui::EndCombo();
+                  }
+                  ImGui::SameLine();
+                  ImGui::SetNextItemWidth(lineH * 15);
                   ImGui::InputTextWithHint("##import addr", "<put address here>"
                      , w.importAddr, sizeof(w.importAddr));
                   ImGui::SameLine();
                   ImGui::SetNextItemWidth(lineH * 12);
                   ImGui::InputTextWithHint("##import addr label", "address label (optional)"
-                     , w.importAddrLabel, sizeof(w.importAddrLabel));
+                     , w.addrLabel, sizeof(w.addrLabel));
                   ImGui::SameLine();
                   const bool addrValid = isAddressValid(u, w.importAddr);
                   if (!addrValid) {
@@ -428,8 +451,8 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                   }
                   if (ImGui::Button("Import")) {
                      sendRequest(u, { {"import_address", {{"address", w.importAddr}
-                        , {"label", w.importAddrLabel}, {"wallet", walletId}}}});
-                     w.importAddrIsActive = false;
+                        , {"label", w.addrLabel}, {"wallet", walletId}}}});
+                     w.newAddrIsActive = false;
                      std::lock_guard<std::mutex> lock(mtxReqs_);
                      addrValid_.clear();
                   }
@@ -481,7 +504,7 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                ImGui::EndChild();
                ImGui::TreePop();
             } else { //wallet isn't expanded
-               w.importAddrIsActive = false;
+               w.newAddrIsActive = false;
             }
          }
       }
@@ -550,6 +573,7 @@ void UIAdapter::render(ui::Transactions& txs)
       ImGui::Checkbox("Sent", &txs.showSent);
       ImGui::SameLine();
       ImGui::Checkbox("*", &txs.expandAll);
+      ImGui::SetItemTooltip("Expand all");
    }
    if (rootExpanded) {
       ImGuiTreeNodeFlags txFlags = ImGuiTreeNodeFlags_DrawLinesToNodes |
@@ -671,6 +695,8 @@ void UIAdapter::render(const imba::Users u, ui::Widget& widget)
             if (ImGui::Button(" + ")) {
                //add wallet action
             }
+            ImGui::SetItemTooltip("Create or import new wallet");
+
             ImGui::EndTabItem();
          }
          if (ImGui::BeginTabItem("Send")) {
@@ -1031,6 +1057,7 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          , e.what());
       return convo::ProcessingResult::Error;
    } else if (env.contentType == ContentType::text) {
+      if (env.message.empty()) { return convo::ProcessingResult::Success; }
       if (env.message.find("block:") == 0) {
          const auto curBlock = std::stoul(env.message.substr(6));
          auto& widget = getWidget(env.sender);
