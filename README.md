@@ -10,7 +10,7 @@ tasks including CEXs support, also serving as remote UI.
 
 Currently only Windows + OpenGL back-end supported, though any other imgui-supported
 back-end can be added (I'm thinking of adding Linux+SDL3 and OSX+OpenGL next, for the
-latter testers are demanded, maybe Android will follow after thos). Even on not a
+latter testers are demanded, maybe Android will follow after those). Even on not a
 top-rated 6y.o. gaming laptop it easily provides 40+fps giving CPU load around 1%.
 
 ## Building
