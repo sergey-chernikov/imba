@@ -261,12 +261,12 @@ namespace imba {
       struct Transaction
       {
          Transaction() {}
-         Transaction(const Transaction& tx)
-         { operator=(tx); }
+         Transaction(const Transaction& tx) { operator=(tx); }
          Transaction& operator=(const Transaction& tx)
          {
-            id = tx.id; cat = tx.cat; subs = tx.subs; label = tx.label;
-            amount = tx.amount; nbConf.store(tx.nbConf.load());
+            id = tx.id; cat = tx.cat; outs = tx.outs; dets = tx.dets;
+            label = tx.label; amount = tx.amount; fee = tx.fee;
+            nbConf.store(tx.nbConf.load());
             confirmed = tx.confirmed; ts = tx.ts; strTS = tx.strTS;
             return *this;
          }
@@ -276,30 +276,57 @@ namespace imba {
             receive,
             send
          };
-         struct Sub {
-            std::string strTS;
+         struct Output {
             Category    cat;
+            int         vout{ -1 };
             std::string address;
             double      amount{ 0 };
-            double      fee{ 0 };
+         };
+         struct Details {
+            struct Input {
+               std::string txId;
+               int vout{ -1 };
+            };
+            struct Output {
+               double      amount{ 0 };
+               std::string address;
+               std::string type;
+            };
+            bool     requested{ false };
+            unsigned vsz{ 0 }, sz{ 0 };
+            unsigned weight{ 0 };
+            unsigned locktime{ 0 };
+            uint32_t blockHeight{ 0 };
+            int32_t  blockIndex{ -1 };
+            std::chrono::system_clock::time_point blockTime;
+            std::string wtxid{};
+            std::vector<Input>   inputs;
+            std::vector<Output>  outputs;
+
+            bool empty() const { return (!vsz && !sz); }
          };
          std::string id;
          Category    cat{ Category::unknown };
-         std::vector<Sub>  subs;
+         std::vector<Output>  outs;
+         Details     dets{};
          std::string label;
          double      amount{ 0 };
+         double      fee{ 0 };
          std::atomic_uint32_t nbConf;
          bool        confirmed{ false };
          std::chrono::system_clock::time_point  ts;
          std::string strTS;
+         bool        focusMe{ false };
+         bool        expanded{ false };
 
          void merge(const Transaction& tx)
          {
             if (label.empty() && !tx.label.empty()) { label = tx.label; }
-            for (const auto& sub : tx.subs) {
-               amount += sub.amount;
-               if (cat != sub.cat) { cat = Category::unknown; }
-               subs.push_back(sub);
+            amount += tx.amount;
+            if (tx.fee < fee) { fee = tx.fee; }
+            for (const auto& out : tx.outs) {
+               if (cat != out.cat) { cat = Category::unknown; }
+               outs.push_back(out);
             }
          }
       };
@@ -311,36 +338,86 @@ namespace imba {
 
          List& operator()()
          {
-            std::lock_guard<std::mutex> lock(mtx_);
-            return data_;
+            std::lock_guard<std::mutex> lock(mtxTXs_);
+            return txs_;
+         }
+         int operator[](const std::string& txid) const
+         {
+            std::lock_guard<std::mutex> lock(mtxTXs_);
+            for (int i = 0; i < txs_.size(); ++i) {
+               if (txid == txs_.at(i).id) { return i; }
+            }
+            return -1;
+         }
+         Transaction& operator[](int i)
+         {
+            std::lock_guard<std::mutex> lock(mtxTXs_);
+            if ((i < 0) || (i >= txs_.size())) {
+               throw std::out_of_range("invalid idx");
+            }
+            return txs_[i];
          }
          unsigned count() const
          {
-            std::lock_guard<std::mutex> lock(mtx_);
-            return (unsigned)data_.size();
+            std::lock_guard<std::mutex> lock(mtxTXs_);
+            return (unsigned)txs_.size();
          }
+         std::mutex& mtx() const { return mtxTXs_; }
+
+         List& ext()
+         {
+            std::lock_guard<std::mutex> lock(mtxExtTXs_);
+            return extTXs_;
+         }
+         Transaction& ext(const std::string& txid, bool lock = true)
+         {
+            if (lock) { mtxExtTXs_.lock(); }
+            for (auto& tx : extTXs_) {
+               if (txid == tx.id) {
+                  if (lock) { mtxExtTXs_.unlock(); }
+                  return tx;
+               }
+            }
+            if (lock) { mtxExtTXs_.unlock(); }
+            throw std::out_of_range("unknown txid " + txid);
+         }
+         void ext(const std::vector<Transaction>& txs)
+         {
+            std::lock_guard<std::mutex> lock(mtxExtTXs_);
+            for (const auto& tx : txs) try {
+               auto& extTX = ext(tx.id, false);
+               extTX = tx;
+            } catch (const std::out_of_range&) {
+               extTXs_.push_back(tx);
+            }
+         }
+
          void insert(const std::vector<Transaction>& txs)
          {
-            std::lock_guard<std::mutex> lock(mtx_);
+            std::lock_guard<std::mutex> lock(mtxTXs_);
             for (const auto& tx : txs) {
                if (txIds_.find(tx.id) == txIds_.end()) {
                   txIds_.insert(tx.id);
-                  data_.insert(data_.cbegin(), tx);
+                  if (txs.size() > 1) {
+                     txs_.push_back(tx);
+                  } else {
+                     txs_.insert(txs_.cbegin(), tx);
+                  }
                } else {
-                  auto it = std::find_if(data_.begin(), data_.end()
+                  auto it = std::find_if(txs_.begin(), txs_.end()
                      , [tx](const Transaction& t) { return (t.id == tx.id); });
-                  if (it == data_.end()) { data_.push_back(tx); }
+                  if (it == txs_.end()) { txs_.push_back(tx); }
                   else { it->merge(tx); }
                }
             }
             if (txs.size() > 1) {
-               std::sort(data_.begin(), data_.end(), [](const Transaction& a
+               std::sort(txs_.begin(), txs_.end(), [](const Transaction& a
                   , const Transaction& b) { return (a.ts > b.ts); });
             }
          }
          void incNbConf()
          {
-            for (auto& tx : data_) {
+            for (auto& tx : txs_) {
                tx.nbConf++;
                if (!tx.confirmed && (tx.nbConf > 1)) {
                   tx.confirmed = true;
@@ -351,10 +428,12 @@ namespace imba {
          bool  showReceived{ true };
          bool  showSent{ true };
          bool  expandAll{ false };
+         char searchBuf[65]{ "" };
+         unsigned found{ 0 };
 
       private:
-         mutable std::mutex   mtx_;
-         List                 data_;
+         mutable std::mutex   mtxTXs_, mtxExtTXs_;
+         List                 txs_, extTXs_;
          std::unordered_set<std::string>  txIds_;
       };
 
@@ -492,7 +571,7 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                      }
                      ImGui::Text(addr.second.address.c_str());
                      ImGui::SameLine();
-                     if (ImGui::Button("Copy")) {
+                     if (ImGui::Button(std::format("Copy##ca {}", j).c_str())) {
                         ImGui::LogToClipboard();
                         ImGui::LogText(addr.second.address.c_str());
                         ImGui::LogFinish();
@@ -521,9 +600,10 @@ void UIAdapter::render(const ui::Balance& bal, bool labels)
       if (labels || bal.confirmed) {
          static const bool checked = true;
          ImGui::BeginDisabled();
-         ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.0f, 1.0f, 1.0f, 0.95f));
+         ImGui::PushStyleColor(ImGuiCol_CheckMark, ImGui::GetStyle().Colors[ImGuiCol_Text]);
+         ImGui::PushStyleColor(ImGuiCol_CheckboxSelectedBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
          ImGui::Checkbox("##dummy", (bool*)&checked);
-         ImGui::PopStyleColor();
+         ImGui::PopStyleColor(), ImGui::PopStyleColor();
          ImGui::EndDisabled();
          ImGui::SameLine();
          ImGui::Text(convo::FixedDecimalValue(8, bal.confirmed.load()).toString().c_str());
@@ -559,11 +639,27 @@ void UIAdapter::render(const ui::Balance& bal, bool labels)
    }
 }
 
-void UIAdapter::render(ui::Transactions& txs)
+void UIAdapter::render(const imba::Users u, ui::Transactions& txs)
 {
    static const ImGuiTreeNodeFlags rootFlags = ImGuiTreeNodeFlags_DrawLinesToNodes
-      | ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Leaf;
+      | ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Leaf |
+      ImGuiTreeNodeFlags_FramePadding;
+   bool searchInited = false;
    const auto nbTXs = txs.count();
+   if (nbTXs) {
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(ImGui::GetTextLineHeightWithSpacing() * 23);
+      if (ImGui::InputTextWithHint("##search txs", "search for TX or address", txs.searchBuf
+         , sizeof(txs.searchBuf), ImGuiInputTextFlags_EnterReturnsTrue |
+         ImGuiInputTextFlags_EscapeClearsAll)) {
+         searchInited = true;
+      }
+      if (txs.searchBuf[0] == 0) { txs.found = 0; }
+      if (txs.found) {
+         ImGui::SameLine();
+         ImGui::Text(": %u", txs.found);
+      }
+   }
    const bool rootExpanded = ImGui::TreeNodeEx(nbTXs ? std::format("total: {}", nbTXs)
       .c_str() : "loading...", rootFlags);
    if (nbTXs) {
@@ -576,13 +672,63 @@ void UIAdapter::render(ui::Transactions& txs)
       ImGui::SetItemTooltip("Expand all");
    }
    if (rootExpanded) {
-      ImGuiTreeNodeFlags txFlags = ImGuiTreeNodeFlags_DrawLinesToNodes |
-         ImGuiTreeNodeFlags_OpenOnArrow;
-      if (txs.expandAll) {
-         txFlags |= ImGuiTreeNodeFlags_DefaultOpen;
-      }
-      ImGui::BeginChild("ChildTX", ImVec2(ImGui::GetContentRegionAvail().x
+      ImGui::BeginChild("ChildTXs", ImVec2(ImGui::GetContentRegionAvail().x
          , ImGui::GetContentRegionAvail().y));
+      if (searchInited) {
+         const std::string& searchStr{ txs.searchBuf };
+         txs.found = 0;
+         for (auto& tx : txs()) {
+            tx.focusMe = false;
+            if (searchStr.length() == 64) {
+               if (tx.id == searchStr) {
+                  tx.focusMe = true;
+                  ++txs.found;
+                  continue;
+               }
+               for (const auto& in : tx.dets.inputs) {
+                  if (in.txId == searchStr) {
+                     tx.focusMe = true;
+                     ++txs.found;
+                     break;
+                  }
+               }
+            } else { //search for address
+               bool addrFound = false;
+               for (const auto& out : tx.outs) {
+                  if (out.address == searchStr) {
+                     tx.focusMe = true;
+                     addrFound = true;
+                     break;
+                  }
+               }
+               if (!addrFound) {
+                  for (const auto& out : tx.dets.outputs) {
+                     if (out.address == searchStr) {
+                        tx.focusMe = true;
+                        addrFound = true;
+                        break;
+                     }
+                  }
+               }
+               if (!addrFound) {
+                  for (const auto& in : tx.dets.inputs) try {
+                     const auto& extTX = txs.ext(in.txId);
+                     for (const auto& out : extTX.dets.outputs) {
+                        if (out.address == searchStr) {
+                           tx.focusMe = true;
+                           addrFound = true;
+                           break;
+                        }
+                     }
+                  } catch (const std::out_of_range&) {}
+               }
+               if (addrFound) { ++txs.found; }
+            }
+         }
+         logger_->debug("[UI:txs:search] {}[{}] found: {}", searchStr
+            , searchStr.length(), txs.found);
+         //if (txs.found) { txs.searchBuf[0] = 0; }
+      }
       int i = 0;
       for (auto& tx : txs()) {
          std::string cat{ "?" };
@@ -597,12 +743,32 @@ void UIAdapter::render(ui::Transactions& txs)
             break;
          default: break;
          }
-
+         ImGuiTreeNodeFlags txFlags = ImGuiTreeNodeFlags_DrawLinesFull |
+            ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_FramePadding;
+         if (txs.expandAll) {
+            txFlags |= ImGuiTreeNodeFlags_DefaultOpen;
+         }
+         if (tx.focusMe) {
+            txFlags |= ImGuiTreeNodeFlags_Selected;
+            tx.expanded = true;
+         }
+         if (tx.expanded) {
+            txFlags |= ImGuiTreeNodeFlags_DefaultOpen;
+         }
+         const auto txAmount = tx.amount + tx.fee;
          ImGui::PushID(i++);
          const bool txExpanded = ImGui::TreeNodeEx(tx.strTS.c_str(), txFlags);
          ImGui::SameLine();
-         ImGui::Text(std::format("{}{}", (tx.amount >= 0) ? " " : "", convo::
-            FixedDecimalValue(tx.amount, 8).toString()).c_str());
+         if (txAmount > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, 1.0f));
+         } else if (txAmount < 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.8f, 1.0f));
+         }
+         ImGui::Text(std::format("{}{}", (txAmount >= 0) ? " " : "", convo::
+            FixedDecimalValue(txAmount, 8).toString()).c_str());
+         if (txAmount != 0) {
+            ImGui::PopStyleColor();
+         }
          ImGui::SameLine();
          ImGui::Text(cat.c_str());
          ImGui::SameLine();
@@ -610,9 +776,10 @@ void UIAdapter::render(ui::Transactions& txs)
             ImGui::Text(std::format("conf#:{}", tx.nbConf.load()).c_str());
          } else {
             ImGui::BeginDisabled();
-            ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.0f, 1.0f, 1.0f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_CheckMark, ImGui::GetStyle().Colors[ImGuiCol_Text]);
+            ImGui::PushStyleColor(ImGuiCol_CheckboxSelectedBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
             ImGui::Checkbox(std::format("##txc {}", i).c_str(), &tx.confirmed);
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(), ImGui::PopStyleColor();
             ImGui::EndDisabled();
          }
          ImGui::SameLine();
@@ -620,54 +787,201 @@ void UIAdapter::render(ui::Transactions& txs)
 
          if (txExpanded) {
             double feePrinted = 0.0;
-            for (const auto& sub : tx.subs) {
-               cat.clear();
-               switch (sub.cat) {
+            for (const auto& out : tx.outs) {
+               switch (out.cat) {
                case ui::Transaction::Category::receive:
                   if (!txs.showReceived) { continue; }
-                  cat = "to:";
                   break;
                case ui::Transaction::Category::send:
                   if (!txs.showSent) { continue; }
-                  cat = "from:";
                   break;
                default: break;
                }
-               if (tx.subs.size() > 1) {
-                  if (sub.strTS != tx.strTS) {
-                     ImGui::BeginDisabled();
-                     ImGui::Text(sub.strTS.c_str());
-                     ImGui::EndDisabled();
-                     ImGui::SameLine();
-                  }
-                  ImGui::BeginDisabled();
-                  ImGui::Text(std::format("{}{}", (sub.amount > 0) ? " " : ""
-                     , convo::FixedDecimalValue(sub.amount, 8).toString()).c_str());
-                  ImGui::EndDisabled();
-               } else {
-                  ImGui::Text("  ");
+               if (tx.outs.size() > 1) {
+                  ImGui::PushStyleColor(ImGuiCol_Text, (out.amount < 0) ?
+                     ImVec4(0.7f, 0.5f, 0.5f, 1.0f) : ImVec4(0.5f, 0.7f, 0.5f, 1.0f));
+                  ImGui::Text(std::format("{}{}", (out.amount > 0) ? " " : ""
+                     , convo::FixedDecimalValue(out.amount, 8).toString()).c_str());
+                  ImGui::PopStyleColor();
+                  ImGui::SameLine();
                }
+               ImGui::BeginDisabled();
+               ImGui::Text("->");
+               ImGui::EndDisabled();
                ImGui::SameLine();
-               ImGui::Text((cat + sub.address).c_str());
-               if ((sub.fee > 0) && (feePrinted != sub.fee)) {
+               ImGui::Text(out.address.c_str());
+               if (out.cat == ui::Transaction::Category::send) {
+                  ImGui::SameLine();
+                  ImGui::BeginDisabled();
+                  ImGui::Text("#");
+                  ImGui::EndDisabled();
+                  ImGui::SameLine();
+                  ImGui::Text("%d", out.vout);
+               }
+               if (tx.fee && (feePrinted != tx.fee)) {
                   ImGui::SameLine();
                   ImGui::BeginDisabled();
                   ImGui::Text(" fee:");
-                  ImGui::SameLine();
-                  ImGui::Text(convo::FixedDecimalValue(sub.fee, 8).toString().c_str());
                   ImGui::EndDisabled();
-                  feePrinted = sub.fee;
+                  ImGui::SameLine();
+                  ImGui::Text(convo::FixedDecimalValue(-tx.fee, 8).toString().c_str());
+                  feePrinted = tx.fee;
                }
             }
-            if (ImGui::Button("Copy")) {
+            ImGuiTreeNodeFlags txDetFlags = ImGuiTreeNodeFlags_DrawLinesNone |
+               ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick |
+               ImGuiTreeNodeFlags_FramePadding;
+            if (tx.focusMe && (tx.id == txs.searchBuf)) {
+               txDetFlags |= ImGuiTreeNodeFlags_Selected;
+            }
+            const bool txDetExpanded = ImGui::TreeNodeEx(tx.id.c_str(), txDetFlags);
+            ImGui::SameLine();
+            if (ImGui::Button(std::format("Copy##ctx {}", i).c_str())) {
                ImGui::LogToClipboard();
                ImGui::LogText(tx.id.c_str());
                ImGui::LogFinish();
             }
-            ImGui::SameLine();
-            ImGui::Text(tx.id.c_str());
-
+            if (txDetExpanded) {
+               if (tx.nbConf.load()) {
+                  ImGui::BeginDisabled();
+                  ImGui::Text("conf#:");
+                  ImGui::EndDisabled();
+                  ImGui::SameLine();
+                  ImGui::Text("%u", tx.nbConf.load());
+                  if (tx.dets.blockHeight) {
+                     ImGui::SameLine();
+                     ImGui::BeginDisabled();
+                     ImGui::Text("block#:");
+                     ImGui::EndDisabled();
+                     ImGui::SameLine();
+                     ImGui::Text("%u", tx.dets.blockHeight);
+                     ImGui::SameLine();
+                     ImGui::BeginDisabled();
+                     ImGui::Text("#");
+                     ImGui::EndDisabled();
+                     ImGui::SameLine();
+                     ImGui::Text("%d", tx.dets.blockIndex);
+                     ImGui::SameLine();
+                     ImGui::BeginDisabled();
+                     ImGui::Text("@");
+                     ImGui::EndDisabled();
+                     ImGui::SameLine();
+                     ImGui::Text(std::format("{:%Y-%m-%d %H:%M:%S}", std::chrono::floor
+                        <std::chrono::seconds>(tx.dets.blockTime)).c_str());
+                  }
+               } else {
+                  ImGui::Button(std::format("Bump fee (RBF)##rbf {}", tx.id).c_str());
+                  ImGui::SameLine();
+                  ImGui::Button(std::format("CPFP##cpfp {}", tx.id).c_str());
+                  ImGui::SameLine();
+                  ImGui::Button(std::format("Remove (pruned funds)##rm {}", tx.id).c_str());
+               }
+               if (!tx.dets.wtxid.empty()) {
+                  ImGui::BeginDisabled();
+                  ImGui::Text("wtxid:");
+                  ImGui::EndDisabled();
+                  ImGui::SameLine();
+                  ImGui::Text(tx.dets.wtxid.c_str());
+               }
+               if (tx.dets.empty()) {
+                  if (tx.dets.requested) {
+                     ImGui::Text("loading...");
+                  } else {
+                     sendRequest(u, { {"tx_details", tx.id}});
+                     tx.dets.requested = true;
+                  }
+               } else {
+                  ImGui::BeginDisabled();
+                  ImGui::Text("vsize:");
+                  ImGui::EndDisabled();
+                  ImGui::SameLine();
+                  if (tx.dets.vsz == tx.dets.sz) {
+                     ImGui::Text("%u", tx.dets.vsz);
+                  } else {
+                     ImGui::Text("%u (%u)", tx.dets.vsz, tx.dets.sz);
+                  }
+                  ImGui::SameLine();
+                  ImGui::BeginDisabled();
+                  ImGui::Text("weight:");
+                  ImGui::EndDisabled();
+                  ImGui::SameLine();
+                  ImGui::Text("%u", tx.dets.weight);
+                  if (tx.dets.locktime) {
+                     ImGui::SameLine();
+                     ImGui::BeginDisabled();
+                     ImGui::Text("locktime:");
+                     ImGui::EndDisabled();
+                     ImGui::SameLine();
+                     ImGui::Text("%u", tx.dets.locktime);
+                  }
+                  for (int n = 0; n < tx.dets.inputs.size(); ++n) {
+                     const auto& in = tx.dets.inputs.at(n);
+                     ImGuiTreeNodeFlags txInFlags = ImGuiTreeNodeFlags_DrawLinesNone |
+                        ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick |
+                        ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_Bullet;
+                     if (tx.focusMe && (in.txId == txs.searchBuf)) {
+                        txInFlags |= ImGuiTreeNodeFlags_Selected;
+                     }
+                     if (ImGui::TreeNodeEx(std::format("< {} #{}", in.txId, in.vout)
+                        .c_str(), txInFlags)) {
+                        const auto txIdx = txs[in.txId];
+                        if (txIdx < 0) try {
+                           auto& extTX = txs.ext(in.txId);
+                           if (in.vout < extTX.dets.outputs.size()) {
+                              const auto& out = extTX.dets.outputs.at(in.vout);
+                              ImGui::Text(convo::FixedDecimalValue(out.amount, 8).toString()
+                                 .c_str());
+                              ImGui::SameLine();
+                              ImGui::Text(out.address.c_str());
+                           }
+                        } catch (const std::out_of_range&) {
+                           ImGui::SameLine();
+                           ImGui::Text("...");
+                           sendRequest(u, { {"ext_tx_details", in.txId} });
+                        } else {
+                           ImGui::SameLine();
+                           if (ImGui::Button("<*>")) {
+                              auto& tx = txs[txIdx];
+                              if (tx.focusMe) {
+                                 tx.focusMe = false;
+                                 tx.expanded = false;
+                              } else {
+                                 tx.focusMe = true;
+                              }
+                           }
+                           ImGui::SetItemTooltip("go to corresponding TX");
+                        }
+                        ImGui::TreePop();
+                     } else {
+                        ImGui::SameLine();
+                        if (ImGui::Button(std::format("Copy##cin {}/{}", i, n).c_str())) {
+                           ImGui::LogToClipboard();
+                           ImGui::LogText(in.txId.c_str());
+                           ImGui::LogFinish();
+                        }
+                     }
+                  }
+                  for (const auto& out : tx.dets.outputs) {
+                     ImGui::Text("   >"); ImGui::SameLine();
+                     ImGui::Text(convo::FixedDecimalValue(out.amount, 8).toString()
+                        .c_str());
+                     ImGui::SameLine();
+                     ImGui::Text(out.address.c_str());
+                     if (!out.type.empty()) {
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled();
+                        ImGui::Text("type:");
+                        ImGui::EndDisabled();
+                        ImGui::SameLine();
+                        ImGui::Text(out.type.c_str());
+                     }
+                  }
+               }
+               ImGui::TreePop();
+            }
             ImGui::TreePop();
+         } else {
+            if (tx.expanded) { tx.expanded = false; }
          }
          ImGui::PopID();
       }
@@ -704,7 +1018,7 @@ void UIAdapter::render(const imba::Users u, ui::Widget& widget)
             ImGui::EndTabItem();
          }
          if (ImGui::BeginTabItem("Transactions")) {
-            render(widget.transactions);
+            render(u, widget.transactions);
             ImGui::EndTabItem();
             widget.newEvent = false;
          }
@@ -1045,6 +1359,35 @@ void UIAdapter::readSettings()
    }
 }
 
+template<typename T>
+static void getField(T& tgt, const json& src, const std::string& key)
+{
+   if (src.contains(key)) {
+      tgt = src[key].get<T>();
+   }
+}
+static void fillTX(ui::Transaction& tx, const json& msg)
+{
+   getField(tx.dets.wtxid, msg, "wtxid");
+   getField(tx.dets.vsz, msg, "vsize");
+   getField(tx.dets.sz, msg, "size");
+   getField(tx.dets.locktime, msg, "locktime");
+   getField(tx.dets.weight, msg, "weight");
+   for (const auto& msgIn : msg["inputs"]) {
+      ui::Transaction::Details::Input in{};
+      getField(in.txId, msgIn, "txid");
+      getField(in.vout, msgIn, "vout");
+      tx.dets.inputs.emplace_back(std::move(in));
+   }
+   for (const auto& msgOut : msg["outputs"]) {
+      ui::Transaction::Details::Output out{};
+      getField(out.address, msgOut, "address");
+      getField(out.amount, msgOut, "amount");
+      getField(out.type, msgOut, "type");
+      tx.dets.outputs.emplace_back(std::move(out));
+   }
+}
+
 convo::ProcessingResult UIAdapter::process(const Envelope &env)
 {
    if (env.contentType == ContentType::capnp) try {
@@ -1172,19 +1515,27 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
             if (strCat == "receive") { cat = ui::Transaction::Category::receive; } else if (strCat == "send") { cat = ui::Transaction::Category::send; }
             const auto& ts = std::chrono::system_clock::from_time_t(
                tx["time"].get<time_t>());
-            const auto& strTS = std::format("{:%Y-%m-%d %H:%M:%S}", std::chrono
-               ::floor<std::chrono::seconds>(ts));
             const auto amount = tx["amount"].get<double>();
 
             ui::Transaction transaction;
             transaction.id = tx["txid"].get<std::string>();
-            transaction.subs.push_back({ .strTS = strTS, .cat = cat, .address =
-               tx["address"].get<std::string>(), .amount = amount, .fee =
-               tx.contains("fee") ? std::abs(tx["fee"].get<double>()) : 0.0 });
+            transaction.outs.push_back({ .cat = cat, .vout = tx["vout"].get<int>()
+               , .address = tx["address"].get<std::string>(), .amount = amount });
             transaction.label = tx["label"].get<std::string>();
             transaction.cat = cat; transaction.amount = amount;
+            transaction.fee = tx.contains("fee") ? tx["fee"].get<double>() : 0.0;
             transaction.nbConf = nbConf; transaction.confirmed = (nbConf > 1);
-            transaction.ts = ts; transaction.strTS = strTS;
+            transaction.ts = ts; transaction.strTS = std::format("{:%Y-%m-%d %H:%M:%S}"
+               , std::chrono::floor<std::chrono::seconds>(ts));
+            if (tx.contains("blockheight")) {
+               transaction.dets.blockHeight = tx["blockheight"].get<uint32_t>();
+               transaction.dets.blockIndex = tx["blockindex"].get<int32_t>();
+               transaction.dets.blockTime = std::chrono::system_clock::from_time_t(
+                  tx["blocktime"].get<time_t>());
+            }
+            const auto& wtxid = tx["wtxid"].get<std::string>();
+            if (wtxid != transaction.id) { transaction.dets.wtxid = wtxid; }
+
             txs.emplace_back(std::move(transaction));
          }
          widget.transactions.insert(txs);
@@ -1193,6 +1544,22 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          std::lock_guard<std::mutex> lock(mtxReqs_);
          addrValid_[msgAddrValid["address"].get<std::string>()] = msgAddrValid
             ["valid"].get<bool>();
+      } else if (msg.contains("tx_details")) {
+         const auto& msgTxDet = msg["tx_details"];
+         auto& widget = getWidget(env.sender);
+         int txIdx = widget.transactions[msgTxDet["txid"].get<std::string>()];
+         if (txIdx < 0) { return convo::ProcessingResult::Error; }
+         widget.status.clear();
+         auto& tx = widget.transactions[txIdx];
+         std::lock_guard<std::mutex> lock(widget.transactions.mtx());
+         fillTX(tx, msgTxDet);
+         tx.dets.requested = false;
+      } else if (msg.contains("ext_tx_details")) {
+         const auto& msgTxDet = msg["ext_tx_details"];
+         ui::Transaction tx{};
+         tx.id = msgTxDet["txid"].get<std::string>();
+         fillTX(tx, msgTxDet);
+         getWidget(env.sender).transactions.ext({ tx });
       } else {
          logger_->warn("[UI:process] unknown update #{} from {}: {}"
             , env.foreignId(), env.sender->name(), env.message);

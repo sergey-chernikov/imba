@@ -91,7 +91,11 @@ namespace imba {
       convo::ProcessingResult processSendTX(const std::string& walletPass);
       convo::ProcessingResult processValidateAddr(const convo::msg::Envelope&
          , const std::string&);
-      convo::ProcessingResult processWalletBalance(const std::string& walletId);
+      convo::ProcessingResult processTxDetails(const convo::msg::Envelope&
+         , const std::string&);
+      convo::ProcessingResult processDecodeTx(const std::string& req
+         , const convo::msg::Envelope&, const std::string& txId
+         , const std::string& rawTX, const std::string& wtxId = {});
 
       void listWallets();
 

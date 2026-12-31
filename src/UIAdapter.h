@@ -48,7 +48,7 @@ namespace imba
       static void endFrame();
       void render(const imba::Users, ui::Widget&);
       void render(const imba::Users, uint32_t curBlock, ui::Wallets&);
-      void render(ui::Transactions&);
+      void render(const imba::Users, ui::Transactions&);
       static void render(const ui::Balance&, bool labels = false);
 
       ui::Widget& getWidget(const std::shared_ptr<convo::msg::User>&);
