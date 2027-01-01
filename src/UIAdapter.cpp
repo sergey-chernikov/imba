@@ -274,7 +274,8 @@ namespace imba {
          enum class Category : uint8_t {
             unknown,
             receive,
-            send
+            send,
+            cancelled
          };
          struct Output {
             Category    cat;
@@ -321,6 +322,10 @@ namespace imba {
 
          void merge(const Transaction& tx)
          {
+            if (tx.cat == Category::cancelled) {
+               operator=(tx);
+               return;
+            }
             if (label.empty() && !tx.label.empty()) { label = tx.label; }
             amount += tx.amount;
             if (tx.fee < fee) { fee = tx.fee; }
@@ -418,10 +423,15 @@ namespace imba {
          void incNbConf()
          {
             for (auto& tx : txs_) {
-               tx.nbConf++;
+               if (tx.cat != Transaction::Category::cancelled) {
+                  tx.nbConf++;
+               }
                if (!tx.confirmed && (tx.nbConf > 1)) {
                   tx.confirmed = true;
                }
+            }
+            for (auto& tx : extTXs_) {
+               tx.nbConf++;
             }
          }
 
@@ -741,6 +751,9 @@ void UIAdapter::render(const imba::Users u, ui::Transactions& txs)
             if (!txs.showSent) { continue; }
             cat = "s";
             break;
+         case ui::Transaction::Category::cancelled:
+            cat = "c";
+            break;
          default: break;
          }
          ImGuiTreeNodeFlags txFlags = ImGuiTreeNodeFlags_DrawLinesFull |
@@ -759,14 +772,20 @@ void UIAdapter::render(const imba::Users u, ui::Transactions& txs)
          ImGui::PushID(i++);
          const bool txExpanded = ImGui::TreeNodeEx(tx.strTS.c_str(), txFlags);
          ImGui::SameLine();
-         if (txAmount > 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, 1.0f));
-         } else if (txAmount < 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.8f, 1.0f));
+         if (tx.cat == ui::Transaction::Category::cancelled) {
+            ImGui::BeginDisabled();
+         } else {
+            if (txAmount > 0) {
+               ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, 1.0f));
+            } else if (txAmount < 0) {
+               ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.8f, 0.8f, 1.0f));
+            }
          }
          ImGui::Text(std::format("{}{}", (txAmount >= 0) ? " " : "", convo::
             FixedDecimalValue(txAmount, 8).toString()).c_str());
-         if (txAmount != 0) {
+         if (tx.cat == ui::Transaction::Category::cancelled) {
+            ImGui::EndDisabled();
+         } else if (txAmount != 0) {
             ImGui::PopStyleColor();
          }
          ImGui::SameLine();
@@ -869,7 +888,7 @@ void UIAdapter::render(const imba::Users u, ui::Transactions& txs)
                      ImGui::Text(std::format("{:%Y-%m-%d %H:%M:%S}", std::chrono::floor
                         <std::chrono::seconds>(tx.dets.blockTime)).c_str());
                   }
-               } else {
+               } else if (tx.cat != ui::Transaction::Category::cancelled) {
                   ImGui::Button(std::format("Bump fee (RBF)##rbf {}", tx.id).c_str());
                   ImGui::SameLine();
                   ImGui::Button(std::format("CPFP##cpfp {}", tx.id).c_str());
@@ -1508,11 +1527,12 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          auto& widget = getWidget(env.sender);
          widget.status.clear();
          for (const auto& tx : msgTXs) {
-            const auto nbConf = tx["confirmations"].get<uint32_t>();
+            auto nbConf = tx["confirmations"].get<uint32_t>();
             if (!nbConf) { widget.newEvent = true; }
             auto cat = ui::Transaction::Category::unknown;
             const auto& strCat = tx["category"].get<std::string>();
-            if (strCat == "receive") { cat = ui::Transaction::Category::receive; } else if (strCat == "send") { cat = ui::Transaction::Category::send; }
+            if (strCat == "receive") { cat = ui::Transaction::Category::receive; }
+            else if (strCat == "send") { cat = ui::Transaction::Category::send; }
             const auto& ts = std::chrono::system_clock::from_time_t(
                tx["time"].get<time_t>());
             const auto amount = tx["amount"].get<double>();
@@ -1522,17 +1542,20 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
             transaction.outs.push_back({ .cat = cat, .vout = tx["vout"].get<int>()
                , .address = tx["address"].get<std::string>(), .amount = amount });
             transaction.label = tx["label"].get<std::string>();
-            transaction.cat = cat; transaction.amount = amount;
-            transaction.fee = tx.contains("fee") ? tx["fee"].get<double>() : 0.0;
-            transaction.nbConf = nbConf; transaction.confirmed = (nbConf > 1);
-            transaction.ts = ts; transaction.strTS = std::format("{:%Y-%m-%d %H:%M:%S}"
-               , std::chrono::floor<std::chrono::seconds>(ts));
             if (tx.contains("blockheight")) {
                transaction.dets.blockHeight = tx["blockheight"].get<uint32_t>();
                transaction.dets.blockIndex = tx["blockindex"].get<int32_t>();
                transaction.dets.blockTime = std::chrono::system_clock::from_time_t(
                   tx["blocktime"].get<time_t>());
+            } else {
+               cat = ui::Transaction::Category::cancelled;
+               nbConf = 0;
             }
+            transaction.cat = cat; transaction.amount = amount;
+            transaction.fee = tx.contains("fee") ? tx["fee"].get<double>() : 0.0;
+            transaction.nbConf = nbConf; transaction.confirmed = (nbConf > 1);
+            transaction.ts = ts; transaction.strTS = std::format("{:%Y-%m-%d %H:%M:%S}"
+               , std::chrono::floor<std::chrono::seconds>(ts));
             const auto& wtxid = tx["wtxid"].get<std::string>();
             if (wtxid != transaction.id) { transaction.dets.wtxid = wtxid; }
 
