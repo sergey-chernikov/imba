@@ -50,6 +50,7 @@ namespace imba
       void render(const imba::Users, uint32_t curBlock, ui::Wallets&);
       void render(const imba::Users, ui::Transactions&);
       static void render(const ui::Balance&, bool labels = false);
+      void renderOrder(const imba::Users, ui::Widget&);
 
       ui::Widget& getWidget(const std::shared_ptr<convo::msg::User>&);
 

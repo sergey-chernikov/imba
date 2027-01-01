@@ -167,6 +167,11 @@ namespace imba {
             std::lock_guard<std::mutex> lock(mtx_);
             return data_;
          }
+         bool empty() const
+         {
+            std::lock_guard<std::mutex> lock(mtx_);
+            return data_.empty();
+         }
          void insert(const List& addresses)
          {
             std::lock_guard<std::mutex> lock(mtx_);
@@ -250,6 +255,7 @@ namespace imba {
             return balance_;
          }
 
+         std::atomic_bool  newEvent{ false };
          bool expandAllAddresses{ false };
 
       private:
@@ -435,6 +441,7 @@ namespace imba {
             }
          }
 
+         std::atomic_bool  newEvent{ false };
          bool  showReceived{ true };
          bool  showSent{ true };
          bool  expandAll{ false };
@@ -447,13 +454,40 @@ namespace imba {
          std::unordered_set<std::string>  txIds_;
       };
 
+      struct Order
+      {
+         struct Output {
+            double   inputAmount{ 0 };
+            char     inputAddress[42]{ "" };
+         };
+         std::vector<Output>  outs{ Output{} };
+         double   fee{ 0 };
+         bool     subFee{ false };
+         bool     startSending{ false };
+         bool     sending{ false };
+         char     inputPassword[64] { "" };
+         String   status;
+         String   errMsg;
+
+         bool isValid() const { return true; }  //TODO
+      };
+
+      struct Config
+      {
+         double   amountStep{ 0.000001 };
+         double   feeStep{ 0.000001 };
+         char amountFmt[5] = "%.8f";
+      };
+
       struct Widget
       {
          String name;
          String status;
          std::atomic_uint32_t curBlock{ 0 };
+         Config         config;
          Wallets        wallets;
          Transactions   transactions;
+         Order          order;
          std::atomic_bool  newEvent{ false };
       };
 
@@ -553,7 +587,8 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                   , ImGui::GetContentRegionAvail().y - lineH * 1.6));
                int j = 0;
                for (auto& addr : w.addresses()) {
-                  ImGuiTreeNodeFlags addrFlags = ImGuiTreeNodeFlags_DrawLinesNone;
+                  ImGuiTreeNodeFlags addrFlags = ImGuiTreeNodeFlags_DrawLinesNone
+                     | ImGuiTreeNodeFlags_FramePadding;
                   if (addr.second.balance.confirmed || wallets.expandAllAddresses) {
                      addrFlags |= ImGuiTreeNodeFlags_DefaultOpen;
                   }
@@ -610,10 +645,14 @@ void UIAdapter::render(const ui::Balance& bal, bool labels)
       if (labels || bal.confirmed) {
          static const bool checked = true;
          ImGui::BeginDisabled();
+#if 0
          ImGui::PushStyleColor(ImGuiCol_CheckMark, ImGui::GetStyle().Colors[ImGuiCol_Text]);
          ImGui::PushStyleColor(ImGuiCol_CheckboxSelectedBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
          ImGui::Checkbox("##dummy", (bool*)&checked);
          ImGui::PopStyleColor(), ImGui::PopStyleColor();
+#else
+         ImGui::Text("!");
+#endif
          ImGui::EndDisabled();
          ImGui::SameLine();
          ImGui::Text(convo::FixedDecimalValue(8, bal.confirmed.load()).toString().c_str());
@@ -638,14 +677,101 @@ void UIAdapter::render(const ui::Balance& bal, bool labels)
       }
       if (bal.txN) {
          ImGui::SameLine();
-         ImGui::Text(std::format("#tx:{}", bal.txN.load()).c_str());
+         ImGui::BeginDisabled();
+         ImGui::Text("#tx:");
+         ImGui::EndDisabled();
+         ImGui::SameLine();
+         ImGui::Text("%u", bal.txN.load());
       }
       if (bal.received && !bal.confirmed) {
          ImGui::SameLine();
          ImGui::BeginDisabled();
-         ImGui::Text(convo::FixedDecimalValue(8, bal.received).toString().c_str());
+         ImGui::Text(std::format("<({})", convo::FixedDecimalValue(8, bal.received)
+            .toString()).c_str());
          ImGui::EndDisabled();
       }
+   }
+}
+
+void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w)
+{
+   static const auto lineH = ImGui::GetTextLineHeightWithSpacing();
+   int rmOutput = -1;
+   for (int i = 0; i < w.order.outs.size(); ++i) {
+      auto& out = w.order.outs[i];
+      ImGui::SetNextItemWidth(lineH * 8);
+      ImGui::InputDouble(std::format("##amount {}", i).c_str(), &out.inputAmount
+         , w.config.amountStep, 0.00000001, w.config.amountFmt);
+      ImGui::SameLine();
+      ImGui::Text("->");
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(lineH * 16);
+      ImGui::InputTextWithHint(std::format("##addr {}", i).c_str(), "output address"
+         , out.inputAddress, sizeof(out.inputAddress));
+      if (i > 0) {
+         ImGui::SameLine();
+         if (ImGui::Button(std::format(" - ##rm {}", i).c_str())) {
+            rmOutput = i;
+         }
+      }
+   }
+   if (rmOutput > 0) {
+      w.order.outs.erase(w.order.outs.begin() + rmOutput);
+   }
+   if (ImGui::Button(" + ##add out")) {
+      w.order.outs.push_back({});
+   }
+   ImGui::SameLine();
+   if (ImGui::Button("Use available balance")) {
+      //TODO
+   }
+   ImGui::SameLine();
+   ImGui::Checkbox("Subtract fee", &w.order.subFee);
+   ImGui::SameLine();
+   ImGui::SetNextItemWidth(lineH * 8);
+   ImGui::InputDouble("##fee", &w.order.fee, w.config.feeStep, 0.00000001
+      , w.config.amountFmt);
+   ImGui::SameLine();
+   if (ImGui::Button("Auto##auto fee")) {
+      //TODO
+   }
+   ImGui::Separator();
+   if (w.order.sending) {
+      if (ImGui::Button("Cancel")) {
+         w.order.status = "cancelling...";
+         w.order.sending = false;   //TODO: put some request here instead
+      }
+   } else {
+      const bool isTXvalid = w.order.isValid();
+      const bool isSending = w.order.startSending;
+      if (isSending || !isTXvalid) {
+         ImGui::BeginDisabled();
+      }
+      if (ImGui::Button("Send")) {
+         w.order.startSending = true;
+      }
+      if (isSending || !isTXvalid) {
+         ImGui::EndDisabled();
+      }
+      if (w.order.startSending) {
+         ImGui::SameLine();
+         ImGui::SetNextItemWidth(lineH * 8);
+         if (ImGui::InputTextWithHint("##password", "wallet password"
+            , w.order.inputPassword, sizeof(w.order.inputPassword)
+            , ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_Password)) {
+            w.order.sending = true;
+            w.order.status = "signing...";
+            w.order.inputPassword[0] = 0;
+         }
+         ImGui::SetKeyboardFocusHere(-1);
+      }
+   }
+   if (!w.order.status().empty()) {
+      ImGui::Text(w.order.status().c_str());
+   }
+   if (!w.order.errMsg().empty()) {
+      //TODO: set red background
+      ImGui::Text(w.order.errMsg().c_str());
    }
 }
 
@@ -1022,24 +1148,46 @@ void UIAdapter::render(const imba::Users u, ui::Widget& widget)
    if (ImGui::Begin(title.c_str(), nullptr, flags)) {
       //const float szRef = ImGui::GetTextLineHeightWithSpacing();
       if (ImGui::BeginTabBar((name + " TabBar").c_str())) {
+         ImGuiTabItemFlags wltTabFlags = ImGuiTabItemFlags_None;
+         if (widget.wallets.newEvent.load()) {
+            wltTabFlags |= ImGuiTabItemFlags_UnsavedDocument;
+         }
          if (ImGui::BeginTabItem("Wallets")) {
             render(u, widget.curBlock.load(), widget.wallets);
             ImGui::Separator();
             if (ImGui::Button(" + ")) {
-               //add wallet action
+               //new wallet action
             }
-            ImGui::SetItemTooltip("Create or import new wallet");
-
+            ImGui::SetItemTooltip("Create new wallet");
+            ImGui::SameLine();
+            if (ImGui::Button("Import##import w")) {
+               //import wallet action
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Load##load w")) {
+               //load wallet action
+            }
             ImGui::EndTabItem();
+            if (widget.wallets.newEvent.load()) {
+               widget.wallets.newEvent = false;
+               widget.newEvent = false;
+            }
          }
          if (ImGui::BeginTabItem("Send")) {
-            ImGui::Text("TX entry should be here");
+            renderOrder(u, widget);
             ImGui::EndTabItem();
          }
-         if (ImGui::BeginTabItem("Transactions")) {
+         ImGuiTabItemFlags txTabFlags = ImGuiTabItemFlags_None;
+         if (widget.transactions.newEvent.load()) {
+            txTabFlags |= ImGuiTabItemFlags_UnsavedDocument;
+         }
+         if (ImGui::BeginTabItem("Transactions", nullptr, txTabFlags)) {
             render(u, widget.transactions);
             ImGui::EndTabItem();
-            widget.newEvent = false;
+            if (widget.transactions.newEvent.load()) {
+               widget.transactions.newEvent = false;
+               widget.newEvent = false;
+            }
          }
          ImGui::EndTabBar();
       }
@@ -1482,6 +1630,10 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          }
          const auto& walletId = msgAddrs["wallet_id"].get<std::string>();
          auto& wallet = widget.wallets[walletId];
+         if (!wallet.addresses.empty() && !addrList.empty()) {
+            widget.newEvent = true;
+            widget.wallets.newEvent = true;
+         }
          wallet.addresses.insert(addrList);
          wallet.balance.txN = sumTxN;
       } else if (msg.contains("addr_balances")) {
@@ -1528,7 +1680,10 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          widget.status.clear();
          for (const auto& tx : msgTXs) {
             auto nbConf = tx["confirmations"].get<uint32_t>();
-            if (!nbConf) { widget.newEvent = true; }
+            if (!nbConf) {
+               widget.newEvent = true;
+               widget.transactions.newEvent = true;
+            }
             auto cat = ui::Transaction::Category::unknown;
             const auto& strCat = tx["category"].get<std::string>();
             if (strCat == "receive") { cat = ui::Transaction::Category::receive; }
