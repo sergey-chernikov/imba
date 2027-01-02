@@ -52,7 +52,7 @@ namespace imba {
 
          bool loadFromFile(const std::string&);
          bool loadFromBuf(const std::string&);
-         std::string dump(const nlohmann::json&) const;
+         static std::string dump(const nlohmann::json&);
 
          DECLARE_SETTING(std::string, logFile);
          DECLARE_SETTING(unsigned, logLevel);

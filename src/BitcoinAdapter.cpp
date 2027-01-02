@@ -134,6 +134,17 @@ ProcessingResult BitcoinAdapter::process(const msg::Envelope &env)
          });
       } else if (msg.contains("is_addr_valid")) {
          return processValidateAddr(env, msg["is_addr_valid"].get<std::string>());
+      } else if (msg.contains("estimate_fee")) {
+         const auto& msgEstFee = msg["estimate_fee"];
+         logger_->debug("[{}:process:estimate_fee] #{} {}", name(), env.foreignId()
+            , Settings::dump(msgEstFee));
+         try {
+            return processFeeEst(env, msgEstFee);
+         } catch (const std::exception& e) {
+            logger_->error("[{}:process:estimate_fee] #{}: {}", name()
+               , env.foreignId(), e.what());
+            return ProcessingResult::Error;
+         }
       } else if (msg.contains("tx_details")) {
          return processTxDetails(env, msg["tx_details"].get<std::string>());
       } else if (msg.contains("ext_tx_details")) {
@@ -233,70 +244,46 @@ void BitcoinAdapter::getAddressTXs(const std::string& address, const Transaction
    });
 }
 
-#if 0
-ProcessingResult BitcoinAdapter::processRecoverTransactions(const cs::mon::Request::RecoverTransactions::Reader& req
-   , const std::string& replyQ, const std::string& corrId)
+ProcessingResult BitcoinAdapter::processFeeEst(const msg::Envelope& env, const json& tx)
 {
-   const std::string address = req.getAddress().getAddress();
-   getAddressTXs(address, [this, replyQ, corrId, blkRange = req.getBlockRange()
-      , address, asset = req.getAddress().getAsset()]
-      (const std::vector<TxDetail>& txs, const std::string& errMsg, bool retry)
+   makeRawTX(tx, [this, env, tx]
+      (const std::string& wallet, const std::string& rawTX, double fee)
    {
-      capnp::MallocMessageBuilder msg;
-      auto msgRep = msg.initRoot<cs::mon::Response>();
-      msgRep.setSuccess(errMsg.empty());
-      if (!errMsg.empty()) {
-         msgRep.setError(errMsg);
-         return sendResponse(replyQ, msg, corrId, makeDumpFnRPC("recoverTXs"
-            , msgRep, replyQ, corrId));
+      if (fee < 0) {
+         pushResponse(user_, env, json{ {"estimate_fee", {{"error", rawTX}}}}
+            .dump(), msg::ContentType::json);
+      } else {
+         requestRPC(convo::RPC::Bitcoin::EstimateSmartFee(rpcEndpoint_, 6)
+            , [this, env, tx, rawTX](const json& response)
+         {
+            double fpb = tx["fpb"].get<double>() / kMult;
+            if (!response.is_null() && response.contains("result")) {
+               const auto& result = response["result"];
+               if (result.contains("feerate")) {
+                  fpb = result["feerate"].get<double>() / 1000.0;
+               }
+            }
+            requestRPC(convo::RPC::Bitcoin::DecodeRawTransaction(rpcEndpoint_, rawTX)
+               , [this, env, fpb](const json& response)
+            {
+               if (response.is_null()) {
+                  pushResponse(user_, env, json{ {"estimate_fee", {{"error", "invalid response"}}} }
+                  .dump(), msg::ContentType::json);
+                  return;
+               }
+               const auto& result = response["result"];
+               const auto vsize = result["vsize"].get<unsigned>();
+               double fee = (double)vsize * fpb;
+               pushResponse(user_, env, json{ {"estimate_fee", {{"fee", fee}
+                  , {"vsize", vsize}, {"weight", result["weight"].get<unsigned>()}
+                  , {"fpb", fpb * (double)kMult}}}}
+                  .dump(), msg::ContentType::json);
+            });
+         });
       }
-      auto msgTxRecover = msgRep.initRecoverTransactions();
-      auto msgAddr = msgTxRecover.initAddress();
-      msgAddr.setAddress(address);
-      msgAddr.setAsset(asset);
-      msgTxRecover.setBlockRange(blkRange);
-      msgTxRecover.setTotalFound(txs.size());
-      auto msgTXs = msgTxRecover.initTransactions(txs.size());
-      for (int i = 0; i < txs.size(); ++i) {
-         auto msgTX = msgTXs[i];
-         const auto& tx = txs.at(i);
-         msgTX.setAmount(tx.amount.toString());
-         msgTX.setTxHash(tx.txHash);
-         msgTX.setCoin(Coin::BTC);
-         msgTX.setConfCount(tx.confCount);
-         msgTX.setBlockNumber(curBlock() - tx.confCount);
-      }
-      sendResponse(replyQ, msg, corrId, makeDumpFnRPC("recoverTXs", msgRep
-         , replyQ, corrId));
-   }, req.getBlockRange().getEndBlock() - curBlock(), curBlock() - req
-      .getBlockRange().getStartBlock());
+   }, false);
    return ProcessingResult::Success;
 }
-
-ProcessingResult BitcoinAdapter::processWithdrawFeeEst(const cs::mon::Request::GetWithdrawalFeeEstimate::Reader& req
-   , const std::string& replyQ, const std::string& corrId)
-{
-   mkWithdrawTX(bs::Address::fromAddressString(req.getToAddress())
-      , std::stod(std::string{ req.getAmount() }) * 1e8
-      , [this, replyQ, corrId](const std::shared_ptr<Transaction>& tx)
-   {
-      capnp::MallocMessageBuilder msg;
-      auto msgRep = msg.initRoot<cs::mon::Response>();
-      auto feeRep = msgRep.initWithdrawalFeeEstimate();
-      msgRep.setSuccess(tx->failedReason.empty());
-      if (!tx->failedReason.empty()) {
-         msgRep.setError(tx->failedReason);
-      }
-      if (tx->feePerByte > 0) {
-         feeRep.setBaseFee(XBTDecimalAmount::fromArithmetic(tx->feePerByte).toString());
-      }
-      feeRep.setEstimatedFee(XBTDecimalAmount::fromRawValue((int64_t)tx->fee).toString());
-      feeRep.setCoin(Coin::BTC);
-      sendResponse(replyQ, msg, corrId);
-   });
-   return ProcessingResult::Success;
-}
-#endif
 
 void BitcoinAdapter::getCurBlock(const std::function<void(uint32_t)>& cb, bool force)
 {
@@ -393,97 +380,113 @@ void BitcoinAdapter::startMonitorTX(const std::string& txId, unsigned pollInterv
 
 ProcessingResult BitcoinAdapter::processAddrBalance(const std::string& address)
 {
-#if 0
-   const auto& failedResponse = [this, meta](const std::string& errMsg)
-   {
-      capnp::MallocMessageBuilder msg;
-      auto rep = msg.initRoot<cs::Response>();
-      rep.setSuccess(false);
-      rep.setError(errMsg);
-      sendResponse(meta.replyTo, msg, meta.correlationId, makeDumpFnRPC("addrBalance"
-         , rep, meta.replyTo, meta.correlationId));
-      return ProcessingResult::Error;
-   };
-#endif
    getAddressTXs(address, [this, address](const std::vector<TxDetail>& txs
       , const std::string& errMsg, bool retry)
    {
       capnp::MallocMessageBuilder msg;
-#if 0
-      auto rep = msg.initRoot<cs::Response>();
-      rep.setSuccess(errMsg.empty());
-      if (!errMsg.empty()) {
-         rep.setError(errMsg);
-         return sendResponse(meta.replyTo, msg, meta.correlationId
-            , makeDumpFnRPC("addrBalance", rep, meta.replyTo, meta.correlationId));
-      }
-      auto msgRep = rep.initGetAddressBalance();
-      auto msgAddr = msgRep.initAddress();
-      msgAddr.setAddress(address);
-      auto msgAsset = msgAddr.initAsset();
-
-      XBTDecimalAmount balance{};
-      for (const auto& tx : txs) {
-         balance += tx.amount;
-      }
-      auto msgAmount = msgRep.initBalance(1)[0];
-      msgAmount.setAmount(balance.toString());
-
-      auto msgTXs = msgRep.initTxs(txs.size());
-      for (int i = 0; i < txs.size(); ++i) {
-         const auto& tx = txs.at(i);
-         auto msgTX = msgTXs[i];
-         msgTX.setTxHash(tx.txHash);
-         auto msgAmount = msgTX.initAmount();
-         msgAmount.setAmount(tx.amount.toString());
-         msgAmount.setCoin(Coin::BTC);
-         msgTX.setConfCount(tx.confCount);
-      }
-      sendResponse(meta.replyTo, msg, meta.correlationId
-         , makeDumpFnRPC("addrBalance", rep, meta.replyTo, meta.correlationId));
-#endif
    });
    return ProcessingResult::Success;
 }
 
-void BitcoinAdapter::mkWithdrawTX(const std::string& recvAddr, uint64_t amount
-   , const TransactionCb& cb)
+void BitcoinAdapter::makeRawTX(const json& tx, const TransactionCb& cb, bool funded)
 {
-   const std::string wallet;  //FIXME
-   auto tx = std::make_shared<Transaction>(Transaction{ recvAddr, amount });
-   const json txOuts = json::array({ {{recvAddr, (double)(amount / 1e8)}} });
-   requestRPC(convo::RPC::Bitcoin::CreateRawTransaction(rpcEndpoint_, wallet, txOuts)
-      , [this, cb, tx, wallet](const json& response)
-   {
-      std::string txRaw;
-      if (response.contains("result") && !response["result"].is_null() &&
-         response["error"].is_null()) {
-         txRaw = response["result"].get<std::string>();
-      } else {
-         logger_->error("[{}::withdraw] invalid create response: {}", name()
-            , response.dump());
-         tx->failedReason = response["error"]["message"].get<std::string>();
-         return cb(tx);
+   std::unordered_map<std::string, json> txOutsByWallet, txInsByWallet;
+   json txOuts = json::array({});
+   for (const auto& out : tx["outputs"]) {
+      txOuts.push_back({ {out["address"].get<std::string>(), out["amount"].get<double>()} });
+   }
+   for (const auto& password : tx["passwords"]) {
+      if (txOuts.is_null() || txOuts.empty()) { break; }
+      const auto& wallet = password["wallet"].get<std::string>();
+      double sumOutAmount = 0;
+      for (const auto& txOut : txOuts) {
+         for (const auto& [addr, amount] : txOut.items()) {
+            sumOutAmount += amount.get<double>();
+         }
       }
-
-      requestRPC(convo::RPC::Bitcoin::FundRawTransaction(rpcEndpoint_, wallet, txRaw)
-         , [this, cb, tx](const json& response)
+      double sumInAmount = 0;
+      json txInputs = json::array({});
+      for (const auto& input : tx["inputs"]) {
+         if (input["wallet"].get<std::string>() != wallet) { continue; }
+         sumInAmount += input["amount"].get<double>();
+         txInputs.push_back({ {"txid", input["txid"].get<std::string>()}
+            , {"vout", input["vout"].get<int>()}});
+      }
+      txInsByWallet[wallet] = txInputs;
+      const double diff = sumInAmount - sumOutAmount - tx["fee"].get<double>();
+      if (diff >= -5e9) {
+         if (diff > 0.000002) {  //200sat
+            const auto& change = tx["change"];
+            txOuts.push_back({ {change["address"].get<std::string>(), convo::
+               FixedDecimalValue(diff, 8).toDouble()}});
+         }
+         txOutsByWallet[wallet] = std::move(txOuts);
+      } else {
+         if (dumpAPI_) {
+            logger_->debug("[{}:makeRawTX:{}] diff={}, sumIn={}, sumOut={}"
+               , name(), wallet, diff, sumInAmount, sumOutAmount);
+         }
+         auto txOutsCopy = txOuts;
+         for (int i = txOutsCopy.size() - 1; i >= 0; --i) {
+            if (sumInAmount <= 0) { break; }
+            for (auto& [addr, amount] : txOutsCopy[i].items()) {
+               const auto amountVal = amount.get<double>();
+               if (amountVal <= sumInAmount) {
+                  sumInAmount -= amountVal;
+                  txOuts.erase(i);
+               } else {
+                  amount = sumInAmount;
+                  txOuts[i][addr] = amountVal - sumInAmount;
+                  sumInAmount = 0;
+               }
+            }
+         }
+         txOutsByWallet[wallet] = txOutsCopy;
+      }
+   }
+   if (dumpAPI_) {
+      logger_->debug("[{}:makeRawTX] {}", name(), txOutsByWallet.size());
+      for (const auto& out : txOutsByWallet) {
+         logger_->debug("[{}:makeRawTX:{}] outputs: {}\ninputs: {}", name()
+            , out.first, out.second.dump(), txInsByWallet.at(out.first).dump());
+      }
+   }
+   for (const auto& byWallet : txOutsByWallet) {
+      requestRPC(convo::RPC::Bitcoin::CreateRawTransaction(rpcEndpoint_
+         , byWallet.first, byWallet.second, txInsByWallet.at(byWallet.first))
+         , [this, cb, wallet=byWallet.first, funded](const json& response)
       {
+         std::string txRaw;
          if (response.contains("result") && !response["result"].is_null() &&
             response["error"].is_null()) {
-            tx->fundedHex = response["result"]["hex"].get<std::string>();
-            tx->fee = (uint64_t)(response["result"]["fee"].get<double>() * 1e8);
-            tx->feePerByte = 0;
+            txRaw = response["result"].get<std::string>();
          } else {
-            logger_->error("[{}::withdraw] invalid fund response: {}", name(), response.dump());
-            tx->failedReason = response["error"]["message"].get<std::string>();
+            logger_->error("[{}::makeRawTX:{}] invalid response: {}", name()
+               , wallet, response.dump());
+            return cb(wallet, response["error"]["message"].get<std::string>(), -1);
          }
-         cb(tx);
+         if (funded) {
+            requestRPC(convo::RPC::Bitcoin::FundRawTransaction(rpcEndpoint_, wallet, txRaw)
+               , [this, cb, wallet](const json& response)
+            {
+               if (response.contains("result") && !response["result"].is_null() &&
+                  response["error"].is_null()) {
+                  cb(wallet, response["result"]["hex"].get<std::string>()
+                     , response["result"]["fee"].get<double>());
+               } else {
+                  logger_->error("[{}:makeRawTX:{}] invalid fund response: {}"
+                     , name(), wallet, response.dump());
+                  cb(wallet, response["error"]["message"].get<std::string>(), -1);
+               }
+            });
+         } else {
+            cb(wallet, txRaw, 0);
+         }
       });
-   });
+   }
 }
 
-ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*TODO: put TX struct*/)
+ProcessingResult BitcoinAdapter::processSendTX(const json& tx)
 {
    const auto& failedResponse = [this](const std::string& errMsg
       , bool canRecover = false)
@@ -512,12 +515,11 @@ ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*T
    }
 #endif
    const double amount = 0.0001; //FIXME
-   const std::string wallet;
-   mkWithdrawTX(destAddr, (uint64_t)(amount * 1e8), [this, walletPass
-      , failedResponse, wallet](const std::shared_ptr<Transaction>& tx)
+   makeRawTX(tx, [this, tx, failedResponse](const std::string& wallet
+      , const std::string& rawTX, double fee)
    {
-      if (!tx->failedReason.empty()) {
-         return failedResponse(tx->failedReason);
+      if (fee < 0) {
+         return failedResponse(rawTX);
       }
       const auto& signAndSendTX = [this, failedResponse](const json& response)
       {
@@ -547,8 +549,8 @@ ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*T
             } else {
                return failedResponse(response["error"]["message"].get<std::string>());
             }
-            capnp::MallocMessageBuilder msg;
 #if 0
+            capnp::MallocMessageBuilder msg;
             auto msgResp = msg.initRoot<cs::Response>();
             msgResp.setSuccess(true);
             auto msgWithdraw = msgResp.initWithdraw().initTxId();
@@ -561,6 +563,7 @@ ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*T
          });
          return convo::ProcessingResult::Error;
       };
+#if 0 //FIXME
       if (!walletPass.empty()) {
          requestRPC(convo::RPC::Bitcoin::UnlockWallet(rpcEndpoint_, wallet
             , settings_["wallet_pass"].get<std::string>(), 10)
@@ -573,6 +576,7 @@ ProcessingResult BitcoinAdapter::processSendTX(const std::string& walletPass /*T
          requestRPC(convo::RPC::Bitcoin::SignRawTransaction(rpcEndpoint_, wallet
             , tx->fundedHex), signAndSendTX);
       }
+#endif
       return ProcessingResult::Success;
    });
    return ProcessingResult::Success;
@@ -756,11 +760,13 @@ void BitcoinAdapter::getSpendableAddresses(const std::string& wallet)
          const auto& address = addr["address"].get<std::string>();
          seenAddrs.insert(address);
          const auto amount = (int64_t)(addr["amount"].get<double>() * kMult);
+         std::pair<std::string, double> outp = {std::format("{}:{}", addr["txid"]
+            .get<std::string>(), addr["vout"].get<int>()), addr["amount"].get<double>() };
          const auto nbConf = addr["confirmations"].get<uint32_t>();
          const auto& it = addresses_.find(address);
          if (it == addresses_.end()) {
             const auto& id = std::format("#{:04}", lastAddrIndex_++);
-            AddrBalance addrBal{ .txN = 1, .id = id };
+            AddrBalance addrBal{ .txN = 1, .id = id, .outpoints = {outp} };
             if (nbConf > 2) {
                addrBal.trusted = amount;
             } else {
@@ -768,12 +774,14 @@ void BitcoinAdapter::getSpendableAddresses(const std::string& wallet)
             }
             addresses_[address] = std::move(addrBal);
          } else if (it->second.isNew) {
+            it->second.outpoints.emplace(outp);
             if (nbConf > 2) {
                it->second.trusted += amount;
             } else {
                it->second.pending += amount;
             }
          } else {
+            it->second.outpoints.emplace(outp);
             if (nbConf > 2) {
                it->second.trusted = amount;
             } else {
@@ -786,9 +794,15 @@ void BitcoinAdapter::getSpendableAddresses(const std::string& wallet)
       for (const auto& addr : seenAddrs) {
          auto& bal = addresses_[addr];
          bal.isNew = false;
+         auto outpoints = json::array({});
+         for (const auto& outp : bal.outpoints) {
+            const auto it = outp.first.find(':');
+            outpoints.push_back({ {"txid", outp.first.substr(0, it)}, {"vout"
+               , std::stoi(outp.first.substr(it + 1))}, {"amount", outp.second}});
+         }
          addresses.push_back({ {"address", addr}, {"id", bal.id}
             , {"confirmed", bal.trusted}, {"unconfirmed", bal.pending}
-            , {"txN", bal.txN} });
+            , {"txN", bal.txN}, {"outpoints", outpoints}});
       }
       pushUpdate(user_, uiUser_, json{ {"addr_balances", msgAddrsBal} }
          .dump(), msg::ContentType::json);

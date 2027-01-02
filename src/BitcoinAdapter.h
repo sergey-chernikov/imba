@@ -13,6 +13,7 @@ namespace spdlog {
 }
 
 namespace imba {
+
    class BitcoinAdapter : public imba::Adapter, public convo::WorkerPool
    {
    public:
@@ -27,12 +28,6 @@ namespace imba {
    protected:
       std::shared_ptr<convo::Worker> worker(const std::shared_ptr<convo::InData>&) override;
 
-#if 0
-      convo::ProcessingResult processRecoverTransactions(const cs::mon::Request::RecoverTransactions::Reader&
-         , const std::string& replyQ, const std::string& corrId) override;
-      convo::ProcessingResult processWithdrawFeeEst(const cs::mon::Request::GetWithdrawalFeeEstimate::Reader&
-         , const std::string& replyQ, const std::string& corrId) override;
-#endif
    private:
       bool start() override;
 
@@ -49,33 +44,9 @@ namespace imba {
       void presentPubKey(convo::msg::SeqId reqId, const std::string& pubKey
          , uint32_t cnt);
 
-      struct Transaction
-      {
-         std::string destAddress;
-         uint64_t    amount;
-         std::function<void(const std::string&)>   fnCleanUp{ nullptr };
-         std::string signId{};
-         std::string txId{};
-         std::string walletId{};
-         std::string changeAddr{};
-         uint64_t    changeAmount{ 0 };
-         uint64_t    totalInput{ 0 };
-         uint64_t    fee{ 2300 };
-         float       feePerByte{ 3.0 };
-         int   nbSpenders{ 0 };
-         int   nbRecipients{ 0 };
-         std::string failedReason{};
-         std::string fundedHex{};
-
-         ~Transaction()
-         {
-            if (!signId.empty() && fnCleanUp) {
-               fnCleanUp(signId);
-            }
-         }
-      };
-      using TransactionCb = std::function<void(const std::shared_ptr<Transaction>&)>;
-      void mkWithdrawTX(const std::string& recvAddr, uint64_t amount, const TransactionCb&);
+      using TransactionCb = std::function<void(const std::string& wallet
+         , const std::string& rawTX, double fee)>;
+      void makeRawTX(const nlohmann::json&, const TransactionCb&, bool funded = true);
 
       struct TxDetail
       {
@@ -88,7 +59,7 @@ namespace imba {
       void getAddressTXs(const std::string& address, const TransactionsCb&
          , uint32_t minConf = 0, uint32_t maxConf = 9999999);
       convo::ProcessingResult processAddrBalance(const std::string& address);
-      convo::ProcessingResult processSendTX(const std::string& walletPass);
+      convo::ProcessingResult processSendTX(const nlohmann::json&);
       convo::ProcessingResult processValidateAddr(const convo::msg::Envelope&
          , const std::string&);
       convo::ProcessingResult processTxDetails(const convo::msg::Envelope&
@@ -96,6 +67,8 @@ namespace imba {
       convo::ProcessingResult processDecodeTx(const std::string& req
          , const convo::msg::Envelope&, const std::string& txId
          , const std::string& rawTX, const std::string& wtxId = {});
+      convo::ProcessingResult processFeeEst(const convo::msg::Envelope&
+         , const nlohmann::json& tx);
 
       void listWallets();
 
@@ -138,6 +111,7 @@ namespace imba {
          uint32_t txN{ 0 };
          std::string id{};
          bool  isNew{ true };
+         std::unordered_map<std::string, double>   outpoints;
       };
 
       std::unordered_map<std::string, Balance>     wallets_;
@@ -145,6 +119,7 @@ namespace imba {
       int      lastAddrIndex_{ 0 };
       unsigned numTXsToSkip_{ 0 };
    };
+  
 }
 
 #endif // __BITCOIN_ADAPTER_H__

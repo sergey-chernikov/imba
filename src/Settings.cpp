@@ -118,7 +118,8 @@ bool Settings::loadFromBuf(const std::string& buf)
 static void replacePassword(json& obj)
 {
    for (auto& [key, item] : obj.items()) {
-      if ((key == "password") && item.is_string()) {
+      if ((key == "password") && item.is_string() && !item.get<std::string>()
+         .empty()) {
          item = "*****";
       }
       else if (item.is_object()) {
@@ -132,7 +133,7 @@ static void replacePassword(json& obj)
    }
 }
 
-std::string Settings::dump(const json& obj) const
+std::string Settings::dump(const json& obj)
 {
    if (obj.is_null()) { return "nil"; }
    auto objCopy = obj;

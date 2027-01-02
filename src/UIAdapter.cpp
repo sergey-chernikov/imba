@@ -131,18 +131,25 @@ namespace imba {
          Address() {}
          Address(const Address& addr)
             : address(addr.address), updated(addr.updated)
-            , selected(addr.selected)
+            , selected(addr.selected), outpoints(addr.outpoints)
          {
             if (addr.label[0] != 0) {
                std::memcpy(label, addr.label, sizeof(label));
             }
             balance = addr.balance;
          }
+
+         struct Outpoint {
+            std::string txid;
+            int      vout{ -1 };
+            double   amount{ 0 };
+         };
          std::string address;
          char label[128]{ "" };
          bool     updated{ false };
          bool     selected{ false };
          Balance  balance;
+         std::vector<Outpoint>   outpoints;
       };
       
       class Addresses
@@ -172,6 +179,28 @@ namespace imba {
             std::lock_guard<std::mutex> lock(mtx_);
             return data_.empty();
          }
+         List selected() const
+         {
+            List result{};
+            std::lock_guard<std::mutex> lock(mtx_);
+            for (const auto& addr : data_) {
+               if (addr.second.selected) {
+                  result[addr.first] = addr.second;
+               }
+            }
+            return result;
+         }
+         List spendable() const
+         {
+            List result{};
+            std::lock_guard<std::mutex> lock(mtx_);
+            for (const auto& addr : data_) {
+               if (!addr.second.outpoints.empty()) {
+                  result[addr.first] = addr.second;
+               }
+            }
+            return result;
+         }
          void insert(const List& addresses)
          {
             std::lock_guard<std::mutex> lock(mtx_);
@@ -182,7 +211,7 @@ namespace imba {
 
       private:
          mutable std::mutex   mtx_;
-         List          data_;
+         List                 data_;
       };
 
       struct Wallet
@@ -228,11 +257,41 @@ namespace imba {
             }
             throw std::out_of_range(walletId + " not found");
          }
+         using ByWallet = std::unordered_map<std::string, Addresses::List>;
+         ByWallet selected() const
+         {
+            ByWallet result;
+            std::lock_guard<std::mutex> lock(mtx_);
+            for (const auto& w : data_) {
+               const auto& walletId = w.id();
+               for (const auto& addr : w.addresses.selected()) {
+                  result[walletId][addr.first] = addr.second;
+               }
+            }
+            return result;
+         }
+         ByWallet spendable() const
+         {
+            ByWallet result;
+            std::lock_guard<std::mutex> lock(mtx_);
+            for (const auto& w : data_) {
+               const auto& walletId = w.id();
+               for (const auto& addr : w.addresses.spendable()) {
+                  result[walletId][addr.first] = addr.second;
+               }
+            }
+            return result;
+         }
 
          bool empty() const
          {
             std::lock_guard<std::mutex> lock(mtx_);
-            return data_.empty();
+            if (data_.empty()) { return true; }
+            bool ea = true;
+            for (const auto& w : data_) {
+               ea &= w.addresses.empty();
+            }
+            return ea;
          }
          void append(const Wallet& w)
          {
@@ -459,24 +518,153 @@ namespace imba {
          struct Output {
             double   inputAmount{ 0 };
             char     inputAddress[42]{ "" };
+            bool     isAddrValid{ false };
+            bool     addrValidationInProgress{ false };
+         };
+         struct Input : public Address::Outpoint {
+            std::string wallet;
          };
          std::vector<Output>  outs{ Output{} };
+         std::vector<Input>   inputs;
+         std::unordered_map<std::string, std::array<char, 64>> inWallets;
+         std::string changeAddr;
+         double   change{ 0 };
          double   fee{ 0 };
-         bool     subFee{ false };
+         bool     rbf{ true };
+         bool     subFee{ true };
+         float    feePerByte{ 1 };
+         std::atomic_bool     feeEstInProgress{ false };
+         std::atomic_uint32_t vsize{ 0 };
          bool     startSending{ false };
          bool     sending{ false };
-         char     inputPassword[64] { "" };
          String   status;
          String   errMsg;
 
-         bool isValid() const { return true; }  //TODO
+         std::pair<double, Addresses::List> selectInputs(double amount
+            , const Wallets::ByWallet& byWallet)
+         {
+            Addresses::List result;
+            inputs.clear();
+            inWallets.clear();
+            double filledAmount = 0;
+            if (byWallet.empty() || !amount) {
+               return { filledAmount, result };
+            }
+            for (const auto& byW : byWallet) {
+               inWallets[byW.first] = {};
+               for (const auto& addr : byW.second) {
+                  Address a{};
+                  a.address = addr.second.address;
+                  std::memcpy(a.label, addr.second.label, sizeof(a.label));
+                  for (const auto& outp : addr.second.outpoints) {
+                     filledAmount += outp.amount;
+                     a.outpoints.push_back(outp);
+                     inputs.push_back({ outp, byW.first });
+                     if (filledAmount >= amount) { break; }
+                  }
+                  result[addr.first] = a;
+                  if (filledAmount >= amount) { break; }
+               }
+               if (filledAmount >= amount) { break; }
+            }
+            return { filledAmount, result };
+         }
+         json toJson(const std::string& fallbackAddr = {}, const std::string&
+            chgAddr = {}) const
+         {
+            json msgPasswords = json::array({});
+            for (const auto& w : inWallets) {
+               msgPasswords.push_back({ {"wallet", w.first}, {"password"
+                  , w.second.data()}});
+            }
+            json msgInputs = json::array({});
+            for (const auto& input : inputs) {
+               msgInputs.push_back({ {"txid", input.txid}, {"vout", input.vout}
+                  , {"amount", convo::FixedDecimalValue(input.amount, 8).toDouble()}
+                  , {"wallet", input.wallet}});
+            }
+            json msgOutputs = json::array({});
+            for (const auto& out : outs) {
+               msgOutputs.push_back({ {"amount", convo::FixedDecimalValue(out.inputAmount
+                  , 8).toDouble()}, {"address", ((out.inputAddress[0] == 0) &&
+                     !fallbackAddr.empty()) ? fallbackAddr : out.inputAddress}});
+            }
+            return { {"change", {{"address", (changeAddr.empty() && !chgAddr.empty())
+               ? chgAddr : changeAddr}, {"amount", convo::FixedDecimalValue(change, 8).toDouble()}}}
+               , {"fpb", feePerByte}, {"fee", convo::FixedDecimalValue(fee, 8).toDouble()}
+               , {"inputs", msgInputs}, {"outputs", msgOutputs}
+               , {"passwords", msgPasswords}, {"RBF", rbf}};
+         }
+         double outputSum() const
+         {
+            double result = fee;
+            for (const auto& out : outs) {
+               result += out.inputAmount;
+            }
+            return result;
+         }
+         bool isValid() const
+         {
+            if (!fee) { return false; }
+            if (inputs.empty()) { return false; }
+            const auto outSum = outputSum();
+            if (!outSum) { return false; }
+            if (!inputs.empty()) {
+               double inAmount = 0;
+               for (const auto& in : inputs) { inAmount += in.amount; }
+               if (inAmount < outSum) { return false; }
+            }
+            for (const auto& out : outs) {
+               if (out.inputAddress[0] == 0) { return false; }
+            }
+            return true;
+         }
+         void stopAddressValidation(const std::string& address, bool isValid)
+         {
+            for (auto& out : outs) {
+               if (address == out.inputAddress) {
+                  out.addrValidationInProgress = false;
+                  out.isAddrValid = isValid;
+               }
+            }
+         }
       };
 
-      struct Config
+      struct Configuration
       {
-         double   amountStep{ 0.000001 };
-         double   feeStep{ 0.000001 };
-         char amountFmt[5] = "%.8f";
+         struct Config {
+            double   amountStep{ 0.001 };
+            double   feeStep{ 0.000001 };
+            char fmtAmount[5] = "%.8f";
+         };
+
+         auto& operator()()
+         {
+            std::lock_guard<std::mutex> lock(mtx_);
+            return data_;
+         }
+         auto& operator[](const std::string& symbol)
+         {
+            std::lock_guard<std::mutex> lock(mtx_);
+            return data_[symbol];
+         }
+         void clear()
+         {
+            std::lock_guard<std::mutex> lock(mtx_);
+            data_.clear();
+         }
+         std::vector<std::string> symbols() const
+         {
+            std::vector<std::string> result;
+            std::lock_guard<std::mutex> lock(mtx_);
+            result.reserve(data_.size());
+            for (const auto& cfg : data_) { result.push_back(cfg.first); }
+            return result;
+         }
+
+      private:
+         mutable std::mutex   mtx_;
+         std::map<std::string, Config> data_{ {"BTC", Config{}} };
       };
 
       struct Widget
@@ -484,7 +672,7 @@ namespace imba {
          String name;
          String status;
          std::atomic_uint32_t curBlock{ 0 };
-         Config         config;
+         Configuration  config;
          Wallets        wallets;
          Transactions   transactions;
          Order          order;
@@ -568,7 +756,7 @@ void UIAdapter::render(imba::Users u, uint32_t curBlock, ui::Wallets& wallets)
                   ImGui::InputTextWithHint("##import addr label", "address label (optional)"
                      , w.addrLabel, sizeof(w.addrLabel));
                   ImGui::SameLine();
-                  const bool addrValid = isAddressValid(u, w.importAddr);
+                  const auto [addrValid, requestSent] = isAddressValid(u, w.importAddr);
                   if (!addrValid) {
                      ImGui::BeginDisabled();
                   }
@@ -693,21 +881,67 @@ void UIAdapter::render(const ui::Balance& bal, bool labels)
    }
 }
 
-void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w)
+void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w, const std::string& symbol)
 {
    static const auto lineH = ImGui::GetTextLineHeightWithSpacing();
+   ui::Wallets::ByWallet spendable;
+   const auto& selected = w.wallets.selected();
+   if (selected.empty()) {
+      spendable = w.wallets.spendable();
+      if (spendable.empty()) {
+         ImGui::Text("No spendable wallets found");
+      } else {
+         for (const auto& byWallet : spendable) {
+            ImGui::Text("< wallet %s:", byWallet.first.c_str());
+            ImGui::SameLine();
+            ImGui::Text(convo::FixedDecimalValue(8, w.wallets[byWallet.first]
+               .balance.confirmed).toString().c_str());
+         }
+      }
+   } else {
+      for (const auto& byWallet : selected) {
+         for (const auto& addr : byWallet.second) {
+            ImGui::Text("< %s:", byWallet.first.c_str());
+            ImGui::SameLine();
+            ImGui::Text(convo::FixedDecimalValue(8, addr.second.balance.confirmed)
+               .toString().c_str());
+            ImGui::SameLine();
+            ImGui::Text(addr.second.address.c_str());
+            if (addr.second.label[0] != 0) {
+               ImGui::SameLine();
+               ImGui::Text("(%s)", addr.second.label);
+            }
+         }
+      }
+   }
+   ImGui::Separator();
    int rmOutput = -1;
+   const auto& config = w.config[symbol];
    for (int i = 0; i < w.order.outs.size(); ++i) {
       auto& out = w.order.outs[i];
       ImGui::SetNextItemWidth(lineH * 8);
-      ImGui::InputDouble(std::format("##amount {}", i).c_str(), &out.inputAmount
-         , w.config.amountStep, 0.00000001, w.config.amountFmt);
+      if (ImGui::InputDouble(std::format("##amount {}", i).c_str(), &out.inputAmount
+         , config.amountStep, 0.00000001, config.fmtAmount)) {
+         out.inputAmount = std::abs(out.inputAmount);
+         //const auto outSum = w.order.outputSum();
+         const auto& selInputs = w.order.selectInputs(out.inputAmount
+            , selected.empty() ? spendable : selected);
+      }
       ImGui::SameLine();
       ImGui::Text("->");
       ImGui::SameLine();
+      const bool addrValidationInProgress = out.addrValidationInProgress;
+      if (addrValidationInProgress) {
+         ImGui::BeginDisabled();
+      }
       ImGui::SetNextItemWidth(lineH * 16);
-      ImGui::InputTextWithHint(std::format("##addr {}", i).c_str(), "output address"
-         , out.inputAddress, sizeof(out.inputAddress));
+      if (ImGui::InputTextWithHint(std::format("##addr {}", i).c_str(), "output address"
+         , out.inputAddress, sizeof(out.inputAddress), ImGuiInputTextFlags_EnterReturnsTrue)) {
+         std::pair{out.isAddrValid, out.addrValidationInProgress} = isAddressValid(u, out.inputAddress);
+      }
+      if (addrValidationInProgress) {
+         ImGui::EndDisabled();
+      }
       if (i > 0) {
          ImGui::SameLine();
          if (ImGui::Button(std::format(" - ##rm {}", i).c_str())) {
@@ -722,18 +956,67 @@ void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w)
       w.order.outs.push_back({});
    }
    ImGui::SameLine();
+   ImGui::Checkbox("RBF", &w.order.rbf);
+   ImGui::SameLine();
    if (ImGui::Button("Use available balance")) {
-      //TODO
+      double inputsSum = 0;
+      for (const auto& byWallet : (selected.empty() ? spendable : selected)) {
+         for (const auto& addr : byWallet.second) {
+            inputsSum += convo::FixedDecimalValue(8, addr.second.balance.confirmed)
+               .toDouble();
+         }
+      }
+      if (w.order.subFee && (inputsSum > w.order.fee)) {
+         inputsSum -= w.order.fee;
+      }
+      w.order.outs[0].inputAmount = inputsSum;
+      if (w.order.outs.size() > 1) {
+         for (int j = 1; j < w.order.outs.size(); ++j) {
+            w.order.outs[0].inputAmount -= w.order.outs[j].inputAmount;
+         }
+      }
    }
    ImGui::SameLine();
-   ImGui::Checkbox("Subtract fee", &w.order.subFee);
-   ImGui::SameLine();
+   ImGui::Checkbox("Subtract fee:", &w.order.subFee);
    ImGui::SetNextItemWidth(lineH * 8);
-   ImGui::InputDouble("##fee", &w.order.fee, w.config.feeStep, 0.00000001
-      , w.config.amountFmt);
+   if (ImGui::InputDouble("##fee", &w.order.fee, config.feeStep, 0.00000001
+      , config.fmtAmount)) {
+      w.order.fee = std::abs(w.order.fee);
+   }
    ImGui::SameLine();
-   if (ImGui::Button("Auto##auto fee")) {
-      //TODO
+   const bool feeEstInProgress = w.order.feeEstInProgress;
+   if (feeEstInProgress) {
+      ImGui::BeginDisabled();
+   }
+   if (ImGui::Button("Auto")) {
+      auto& addrs = w.wallets().begin()->addresses();
+      const auto& fallbackAddr = addrs.begin()->second.address;
+      const auto& changeAddr = (addrs.size() > 1) ? (++addrs.begin())->second.address
+         : fallbackAddr;
+      w.order.selectInputs(w.order.outputSum(), selected.empty() ? spendable : selected);
+      sendRequest(u, { {"estimate_fee", w.order.toJson(fallbackAddr, changeAddr)} });
+      w.order.feeEstInProgress = true;
+   }
+   if (feeEstInProgress) {
+      ImGui::EndDisabled();
+   }
+   if (w.order.vsize) {
+      ImGui::SameLine();
+      ImGui::BeginDisabled();
+      ImGui::Text("= vsize:");
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::Text("%u", w.order.vsize.load());
+      ImGui::SameLine();
+      ImGui::BeginDisabled();
+      ImGui::Text("*");
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::SetNextItemWidth(lineH * 5);
+      if (ImGui::InputFloat("sat/vB", &w.order.feePerByte, 0.1, 1.0, "%.2f")) {
+         w.order.feePerByte = std::max(0.01f, w.order.feePerByte);
+         w.order.fee = w.order.feePerByte * w.order.vsize.load() / 1e8;
+      }
    }
    ImGui::Separator();
    if (w.order.sending) {
@@ -744,6 +1027,9 @@ void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w)
    } else {
       const bool isTXvalid = w.order.isValid();
       const bool isSending = w.order.startSending;
+      if (isTXvalid) {
+         w.order.errMsg.clear();
+      }
       if (isSending || !isTXvalid) {
          ImGui::BeginDisabled();
       }
@@ -753,17 +1039,30 @@ void UIAdapter::renderOrder(const imba::Users u, ui::Widget& w)
       if (isSending || !isTXvalid) {
          ImGui::EndDisabled();
       }
+      int j = 0;
       if (w.order.startSending) {
-         ImGui::SameLine();
-         ImGui::SetNextItemWidth(lineH * 8);
-         if (ImGui::InputTextWithHint("##password", "wallet password"
-            , w.order.inputPassword, sizeof(w.order.inputPassword)
-            , ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_Password)) {
-            w.order.sending = true;
-            w.order.status = "signing...";
-            w.order.inputPassword[0] = 0;
+         for (auto& wlt : w.order.inWallets) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(lineH * 8);
+            if (ImGui::InputTextWithHint(std::format("##password {}", j).c_str()
+               , std::format("wallet {} password", wlt.first).c_str()
+               , wlt.second.data(), wlt.second.size()
+               , ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_Password)) {
+               if (j == (w.order.inWallets.size() - 1)) {
+                  w.order.sending = true;
+                  w.order.status = "signing...";
+                  for (auto& inW : w.order.inWallets) {
+                     std::memset(inW.second.data(), 0, inW.second.size());
+                  }
+               } else {
+                  ImGui::SetKeyboardFocusHere(1);
+               }
+            }
+            ++j;
          }
-         ImGui::SetKeyboardFocusHere(-1);
+         if (j && (w.order.inWallets.cbegin()->second[0] == 0)) {
+            ImGui::SetKeyboardFocusHere(-j);
+         }
       }
    }
    if (!w.order.status().empty()) {
@@ -1173,9 +1472,18 @@ void UIAdapter::render(const imba::Users u, ui::Widget& widget)
                widget.newEvent = false;
             }
          }
-         if (ImGui::BeginTabItem("Send")) {
-            renderOrder(u, widget);
-            ImGui::EndTabItem();
+         const bool noWallets = widget.wallets.empty();
+         if (noWallets) {
+            ImGui::BeginDisabled();
+         }
+         for (const auto& symbol : widget.config.symbols()) {
+            if (ImGui::BeginTabItem(std::format("Send {}", symbol).c_str())) {
+               renderOrder(u, widget, symbol);
+               ImGui::EndTabItem();
+            }
+         }
+         if (noWallets) {
+            ImGui::EndDisabled();
          }
          ImGuiTabItemFlags txTabFlags = ImGuiTabItemFlags_None;
          if (widget.transactions.newEvent.load()) {
@@ -1205,13 +1513,13 @@ ui::Widget& UIAdapter::getWidget(const std::shared_ptr<convo::msg::User>& u)
    return widget;
 }
 
-SeqId imba::UIAdapter::sendRequest(const imba::Users u, const json& msg)
+SeqId UIAdapter::sendRequest(const imba::Users u, const json& msg)
 {
    const auto& destUser = imba::User::create(u);
    const auto msgId = pushRequest(user_, destUser, msg.dump(), ContentType::json);
    if (dumpAPI_) {
       logger_->debug("[UI::sendRequest] #{} -> {}: {}", msgId, destUser->name()
-         , msg.dump());
+         , Settings::dump(msg));
    }
    return msgId;
 }
@@ -1649,6 +1957,14 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
             const auto& unconfirmed = addr["unconfirmed"].get<int64_t>();
             const auto& addrStr = addr["address"].get<std::string>();
             auto& address = wallet.addresses[id];
+            if (addr.contains("outpoints") && addr["outpoints"].is_array()) {
+               address.outpoints.clear();
+               for (const auto& outp : addr["outpoints"]) {
+                  address.outpoints.push_back(ui::Address::Outpoint{ .txid =
+                     outp["txid"].get<std::string>(), .vout = outp["vout"].get<int>()
+                     , .amount = outp["amount"].get<double>()});
+               }
+            }
             if (address.address.empty()) {
                address.address = addrStr;
                if (addr.contains("label")) {
@@ -1719,9 +2035,27 @@ convo::ProcessingResult UIAdapter::process(const Envelope &env)
          widget.transactions.insert(txs);
       } else if (msg.contains("is_addr_valid")) {
          const auto& msgAddrValid = msg["is_addr_valid"];
-         std::lock_guard<std::mutex> lock(mtxReqs_);
-         addrValid_[msgAddrValid["address"].get<std::string>()] = msgAddrValid
-            ["valid"].get<bool>();
+         const auto& address = msgAddrValid["address"].get<std::string>();
+         const bool isValid = msgAddrValid["valid"].get<bool>();
+         {
+            std::lock_guard<std::mutex> lock(mtxReqs_);
+            addrValid_[address] = isValid;
+         }
+         getWidget(env.sender).order.stopAddressValidation(address, isValid);
+      } else if (msg.contains("estimate_fee")) {
+         const auto& msgEstFee = msg["estimate_fee"];
+         auto& widget = getWidget(env.sender);
+         widget.order.feeEstInProgress = false;
+         if (msgEstFee.contains("fee")) {
+            widget.order.fee = msgEstFee["fee"].get<double>();
+         }
+         if (msgEstFee.contains("vsize")) {
+            widget.order.vsize = msgEstFee["vsize"].get<uint32_t>();
+            widget.order.feePerByte = widget.order.fee * 100000000.0 / widget.order.vsize;
+         }
+         if (msgEstFee.contains("fpb")) {
+            widget.order.feePerByte = msgEstFee["fpb"].get<double>();
+         }
       } else if (msg.contains("tx_details")) {
          const auto& msgTxDet = msg["tx_details"];
          auto& widget = getWidget(env.sender);
@@ -1807,20 +2141,18 @@ bool imba::UIAdapter::stop()
    return true;
 }
 
-bool UIAdapter::isAddressValid(const imba::Users u, const char* addr)
+std::pair<bool, bool> UIAdapter::isAddressValid(const imba::Users u, const char* addr)
 {
-   if (addr[0] == 0) { return false; }
+   if (addr[0] == 0) { return { false, false }; }
    const std::string strAddr{ addr };
-   if (strAddr.length() < 23) { return false; }
-   {
-      std::lock_guard<std::mutex> lock(mtxReqs_);
-      const auto& itValid = addrValid_.find(strAddr);
-      if (itValid == addrValid_.end()) {
-         sendRequest(u, { {"is_addr_valid", strAddr} });
-         addrValid_[strAddr] = false;
-      } else {
-         return itValid->second;
-      }
+   if (strAddr.length() < 23) { return { false, false }; }
+   std::lock_guard<std::mutex> lock(mtxReqs_);
+   const auto& itValid = addrValid_.find(strAddr);
+   if (itValid == addrValid_.end()) {
+      sendRequest(u, { {"is_addr_valid", strAddr} });
+      addrValid_[strAddr] = false;
+      return { false, true };
+   } else {
+      return { itValid->second, false };
    }
-   return false;
 }
